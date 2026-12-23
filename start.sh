@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
 PRESET="${PRESET:-8x1m}"
-IMAGE="${IMAGE:-tensorfold-mistral5-nano:rc8}"
+IMAGE="${IMAGE:-tensorfold-mistral5-nano:rc9}"
 CONTAINER_NAME="${CONTAINER_NAME:-mistral5-nano-tf}"
 MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/NemoChonk-Nano-95B-A7B-Preview}"
 SERVED_NAME="${SERVED_NAME:-Mistral-5-Nano}"
@@ -53,6 +53,8 @@ docker run -d --name "$CONTAINER_NAME" \
   -e TF_NEMOCHONK_BATCH_ONE="${TF_NEMOCHONK_BATCH_ONE:-1}" \
   -e TF_NEMOCHONK_MTP_PROFILE="${TF_NEMOCHONK_MTP_PROFILE:-$DEFAULT_MTP_PROFILE}" \
   -e TF_NEMOCHONK_LARGE_PREFILL="${TF_NEMOCHONK_LARGE_PREFILL:-0}" \
+  -e TF_NEMOCHONK_DENSE_FP8="${TF_NEMOCHONK_DENSE_FP8:-0}" \
+  -e TF_NEMOCHONK_W2_SPARSE="${TF_NEMOCHONK_W2_SPARSE:-0}" \
   ${TENSORFOLD_API_KEY:+-e TENSORFOLD_API_KEY="$TENSORFOLD_API_KEY"} \
   -v "$MODEL_DIR":/models/target:ro \
   -v "$PWD/cache/nv":/cache/nv \

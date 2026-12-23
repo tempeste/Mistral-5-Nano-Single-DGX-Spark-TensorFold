@@ -1,0 +1,429 @@
+diff --git a/zig/kernels/cuda/nemochonk/nc_dense_fp8.cuh b/zig/kernels/cuda/nemochonk/nc_dense_fp8.cuh
+new file mode 100644
+index 00000000..2d4d0f89
+--- /dev/null
++++ b/zig/kernels/cuda/nemochonk/nc_dense_fp8.cuh
+@@ -0,0 +1,86 @@
++// OCP E4M3FN, one linear FP32 scale per 128 contiguous K values.
++#pragma once
++#include <cuda_fp8.h>
++
++extern "C" __global__ void nc_dense_fp8_pack(const __nv_bfloat16* src, uint8_t* q,
++                                             float* scales, uint32_t count) {
++  const uint32_t i = (blockIdx.x * 128 + threadIdx.x) * 4;
++  if (i >= count) return; // count is a multiple of 256
++  float v[4], peak = 0;
++#pragma unroll
++  for (int j = 0; j < 4; ++j) {
++    v[j] = __bfloat162float(src[i + j]);
++    peak = fmaxf(peak, fabsf(v[j]));
++  }
++#pragma unroll
++  for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
++  const float scale = peak > 0 ? peak / 448.f : 1.f;
++  if ((threadIdx.x & 31) == 0) scales[i >> 7] = scale;
++#pragma unroll
++  for (int j = 0; j < 4; ++j)
++    q[i + j] = __nv_cvt_float_to_fp8(v[j] / scale, __NV_SATFINITE, __NV_E4M3);
++}
++
++__device__ __forceinline__ uint4 nc_fp8_decode8(const uint8_t* q, const float* scales, uint32_t i) {
++  uint2 bytes = __ldg(reinterpret_cast<const uint2*>(q + i));
++  float s = __ldg(scales + (i >> 7));
++  uint4 out;
++#pragma unroll
++  for (int j = 0; j < 4; ++j) {
++    uint16_t pair = (j < 2 ? bytes.x : bytes.y) >> (16 * (j & 1));
++    __half2 h = __nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3);
++    float2 f = __half22float2(h);
++    __nv_bfloat162 b = __floats2bfloat162_rn(s * f.x, s * f.y);
++    reinterpret_cast<__nv_bfloat162*>(&out)[j] = b;
++  }
++  return out;
++}
++
++extern "C" __global__ void nc_dense_fp8_unpack(const uint8_t* q, const float* scales,
++                                               uint4* dst, uint32_t count) {
++  const uint32_t i = blockIdx.x * 128 + threadIdx.x;
++  if (i < count / 8) dst[i] = nc_fp8_decode8(q, scales, i * 8);
++}
++
++// One warp per output column. Reuse each 256-weight stripe over up to four rows.
++template<int R>
++__device__ __forceinline__ void nc_fp8_gemv(const __nv_bfloat16* x, const uint8_t* q,
++    const float* scales, void* y, DenseArgs a, uint32_t fp32) {
++  const uint32_t n = blockIdx.x * 4 + (threadIdx.x >> 5);
++  if (n >= a.N) return;
++  const uint32_t lane = threadIdx.x & 31;
++  float acc[R] = {};
++#pragma unroll 2
++  for (uint32_t k = lane * 8; k < a.K; k += 256) {
++    const uint4 w = nc_fp8_decode8(q, scales, n * a.K + k);
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++      const uint4 v = __ldg(reinterpret_cast<const uint4*>(x + r * a.x_stride + k));
++#pragma unroll
++      for (int j = 0; j < 8; ++j)
++        acc[r] += __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&v)[j]) *
++                  __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&w)[j]);
++    }
++  }
++#pragma unroll
++  for (int r = 0; r < R; ++r) {
++#pragma unroll
++    for (int d = 16; d; d >>= 1) acc[r] += __shfl_down_sync(0xffffffff, acc[r], d);
++    if (lane == 0) {
++      const float v = a.clamp_scale > 0 ? nc_clamped_relu2(acc[r], a.clamp_scale) : acc[r];
++      if (fp32) static_cast<float*>(y)[r * a.y_stride + n] = v;
++      else static_cast<__nv_bfloat16*>(y)[r * a.y_stride + n] = __float2bfloat16(v);
++    }
++  }
++}
++
++#define NC_FP8_GEMV(R) \
++extern "C" __global__ void nc_dense_fp8_r##R(const __nv_bfloat16* x, const uint8_t* q, \
++    const float* scales, void* y, DenseArgs a, uint32_t fp32) { \
++  nc_fp8_gemv<R>(x, q, scales, y, a, fp32); \
++}
++NC_FP8_GEMV(1)
++NC_FP8_GEMV(2)
++NC_FP8_GEMV(3)
++NC_FP8_GEMV(4)
++#undef NC_FP8_GEMV
+diff --git a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+index e7a46a01..8111064f 100644
+--- a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
++++ b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+@@ -1,5 +1,6 @@
+ // Bit-exact LBF11 Split-K GEMV (SK=2,3,4), Direct MMA (r=9..16), Gate+Down, and Multi-Row LMHead+Argmax (r=2..16).
+ #include "nc_dense_common.cuh"
++#include "nc_dense_fp8.cuh"
+ 
+ // Decode 8 exact BF16 weights into FP32 registers (0-ULP bit-identical to checkpoint BF16).
+ __device__ __forceinline__ void nc_lbf11_sk_dec8_f(
+@@ -275,7 +276,7 @@ __device__ __forceinline__ uint32_t nc_swiz256(uint32_t row, uint32_t c8) {
+ }
+ 
+ // Eight warps per block, 16 input rows and 8 or 16 output channels.
+-template <typename OutT, bool GATE_DOWN, uint32_t BN = 16, bool PREFETCH = false, bool STAGE = false>
++template <typename OutT, bool GATE_DOWN, uint32_t BN = 16, bool PREFETCH = false, bool STAGE = false, bool FP8 = false>
+ __device__ __forceinline__ void nc_lbf11_mma_impl(
+     const __nv_bfloat16* __restrict__ X,
+     const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+@@ -349,7 +350,8 @@ __device__ __forceinline__ void nc_lbf11_mma_impl(
+         const uint32_t rloc = sg * (BN / 8u) + p;
+         const uint32_t ng = n0 + rloc;
+         sm_w[nc_swiz256(rloc, lane)] = (ng < N)
+-            ? nc_lbf11_dec8_bf8(sm, bp, esc_off, esc, static_cast<uint64_t>(ng) * G + g, lane, lane_mask, e_base)
++            ? (FP8 ? nc_fp8_decode8(sm, reinterpret_cast<const float*>(bp), ng * K + k0 + lane * 8)
++                   : nc_lbf11_dec8_bf8(sm, bp, esc_off, esc, static_cast<uint64_t>(ng) * G + g, lane, lane_mask, e_base))
+             : make_uint4(0u, 0u, 0u, 0u);
+       }
+     }
+@@ -671,3 +673,13 @@ __device__ __forceinline__ void nc_lbf11_lmhead_reg_impl(
+ 
+ NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r2, 2) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r3, 3) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r4, 4)
+ NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r5, 5) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r8, 8)
++
++extern "C" __global__ void __launch_bounds__(256) nc_dense_fp8_mma(
++    const __nv_bfloat16* x, const uint8_t* q, const float* scales, void* y, DenseArgs a, uint32_t fp32) {
++  if (fp32)
++    nc_lbf11_mma_impl<float, false, 16, false, false, true>(x, q, reinterpret_cast<const uint32_t*>(scales), nullptr, nullptr,
++        static_cast<float*>(y), nullptr, a.K, a.N, 0, 0, a.rows, a.x_stride, a.y_stride, a.clamp_scale, 0);
++  else
++    nc_lbf11_mma_impl<__nv_bfloat16, false, 16, false, false, true>(x, q, reinterpret_cast<const uint32_t*>(scales), nullptr, nullptr,
++        static_cast<__nv_bfloat16*>(y), nullptr, a.K, a.N, 0, 0, a.rows, a.x_stride, a.y_stride, a.clamp_scale, 0);
++}
+diff --git a/zig/src/families/nemochonk/cuda/kernel_types.zig b/zig/src/families/nemochonk/cuda/kernel_types.zig
+index 65daa912..d4d2fcaa 100644
+--- a/zig/src/families/nemochonk/cuda/kernel_types.zig
++++ b/zig/src/families/nemochonk/cuda/kernel_types.zig
+@@ -62,11 +62,13 @@ pub const Lbf11Weight = struct {
+ pub const DenseWeight = union(enum) {
+     bf16: Bf16Weight,
+     lbf11: Lbf11Weight,
++    fp8: struct { q: Ref, scales: Ref, N: u32, K: u32 },
+ 
+     pub fn rows(self: DenseWeight) u32 {
+         return switch (self) {
+             .bf16 => |w| w.N,
+             .lbf11 => |w| w.N,
++            .fp8 => |w| w.N,
+         };
+     }
+ 
+@@ -74,6 +76,7 @@ pub const DenseWeight = union(enum) {
+         return switch (self) {
+             .bf16 => |w| w.K,
+             .lbf11 => |w| w.K,
++            .fp8 => |w| w.K,
+         };
+     }
+ 
+@@ -81,6 +84,12 @@ pub const DenseWeight = union(enum) {
+         const r0: usize = row0;
+         return switch (self) {
+             .bf16 => |w| .{ .bf16 = .{ .w = w.w.at(r0 * w.K * 2), .N = n_rows, .K = w.K } },
++            .fp8 => |w| .{ .fp8 = .{
++                .q = w.q.at(r0 * w.K),
++                .scales = w.scales.at(r0 * w.K / 32),
++                .N = n_rows,
++                .K = w.K,
++            } },
+             .lbf11 => |w| blk: {
+                 const g: usize = w.K >> 8;
+                 const blk0: usize = r0 * g;
+diff --git a/zig/src/families/nemochonk/cuda/kernels.zig b/zig/src/families/nemochonk/cuda/kernels.zig
+index 71479a08..0d40925c 100644
+--- a/zig/src/families/nemochonk/cuda/kernels.zig
++++ b/zig/src/families/nemochonk/cuda/kernels.zig
+@@ -87,6 +87,11 @@ pub const Kernels = struct {
+     lbf11_unpack_bf16: Function,
+     lbf11_gather_lut_bf16: Function,
+     w2_sparse: bool = false,
++    dense_fp8: bool = false,
++    fp8_pack: Function,
++    fp8_unpack: Function,
++    fp8_gemv: [4]Function,
++    fp8_mma: Function,
+     head_mma: bool = false,
+     lbf11: Lbf11GemvSet,
+     lbf11_gate_down: [6]Function,
+@@ -247,6 +252,13 @@ pub const Kernels = struct {
+             },
+             .bf16_lmhead_argmax_r1 = try m_bf16.function("nc_bf16_lmhead_argmax_r1"),
+             .clamped_relu2_inplace = try m_bf16.function("nc_clamped_relu2_inplace"),
++            .fp8_pack = try m_sk.function("nc_dense_fp8_pack"),
++            .fp8_unpack = try m_sk.function("nc_dense_fp8_unpack"),
++            .fp8_gemv = .{
++                try m_sk.function("nc_dense_fp8_r1"), try m_sk.function("nc_dense_fp8_r2"),
++                try m_sk.function("nc_dense_fp8_r3"), try m_sk.function("nc_dense_fp8_r4"),
++            },
++            .fp8_mma = try m_sk.function("nc_dense_fp8_mma"),
+             .lbf11_hist = try m_lp.function("nc_lbf11_hist"),
+             .lbf11_count = try m_lp.function("nc_lbf11_count"),
+             .lbf11_pack = try m_lp.function("nc_lbf11_pack"),
+diff --git a/zig/src/families/nemochonk/cuda/kernels_dense.zig b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+index 400b7ef2..5d4d0f17 100644
+--- a/zig/src/families/nemochonk/cuda/kernels_dense.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+@@ -154,6 +154,35 @@ pub const Ops = struct {
+ 
+     pub fn denseMat(k: anytype, s: Stream, x: Ref, w: DenseWeight, y: Ref, tmp_bf16: ?Ref, out_f32: bool, da: DenseArgs) !void {
+         switch (w) {
++            .fp8 => |p| {
++                if (da.rows == 0) return;
++                if (da.rows > 16) {
++                    if (tmp_bf16) |tmp| {
++                        var unpack = Args{};
++                        unpack.add(p.q.ptr);
++                        unpack.add(p.scales.ptr);
++                        unpack.add(tmp.ptr);
++                        unpack.add(p.N * p.K);
++                        try launch(k.fp8_unpack, .{ .grid = .{ .x = (p.N * p.K + 1023) / 1024 }, .block = .{ .x = 128 } }, s, &unpack);
++                        return runBf16Prefill(k, s, x, tmp.ptr, y, out_f32, da);
++                    }
++                }
++                var a = Args{};
++                a.add(x.ptr);
++                a.add(p.q.ptr);
++                a.add(p.scales.ptr);
++                a.add(y.ptr);
++                a.add(da);
++                a.add(@as(u32, @intFromBool(out_f32)));
++                if (da.rows <= 4) {
++                    try launch(k.fp8_gemv[da.rows - 1], .{ .grid = .{ .x = (da.N + 3) / 4 }, .block = .{ .x = 128 } }, s, &a);
++                } else {
++                    try launch(k.fp8_mma, .{
++                        .grid = .{ .x = (da.N + 15) / 16, .y = (da.rows + 15) / 16 },
++                        .block = .{ .x = 256 },
++                    }, s, &a);
++                }
++            },
+             .bf16 => |p| {
+                 if (da.rows >= 17 and (da.K % 64 == 0 or (da.N < 64 and da.K % 8 == 0))) {
+                     try runBf16Prefill(k, s, x, p.w.ptr, y, out_f32, da);
+@@ -242,6 +271,7 @@ pub const Ops = struct {
+     pub fn gateDown(k: anytype, s: Stream, x: Ref, w: DenseWeight, y_gate: Ref, y_down: Ref, tmp_bf16: ?Ref, ga: GateDownArgs) !void {
+         const total_N = ga.N_gate + ga.N_down;
+         switch (w) {
++            .fp8 => return error.UnsupportedFp8Router,
+             .bf16 => |p| {
+                 if (ga.rows >= 17 and ga.K % 32 == 0) {
+                     var args = Args{};
+@@ -420,6 +450,7 @@ pub const Ops = struct {
+         if (da.rows != 1 or da.K > 4096) return false;
+         const lut_ptr: u64 = if (row_lut) |r| r.ptr else 0;
+         switch (w_lo) {
++            .fp8 => return false,
+             .bf16 => |p0| {
+                 if (w_hi) |wh| {
+                     const p1 = wh.bf16;
+diff --git a/zig/src/families/nemochonk/cuda/serve_engine.zig b/zig/src/families/nemochonk/cuda/serve_engine.zig
+index 09186721..26f209fb 100644
+--- a/zig/src/families/nemochonk/cuda/serve_engine.zig
++++ b/zig/src/families/nemochonk/cuda/serve_engine.zig
+@@ -192,6 +192,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+     h.k = try family.kernels.Kernels.load(gpa, d);
+ 
+     h.k.?.w2_sparse = try env.read(bool, "TF_NEMOCHONK_W2_SPARSE", false);
++    h.k.?.dense_fp8 = try env.read(bool, "TF_NEMOCHONK_DENSE_FP8", false);
+     h.k.?.head_mma = try env.read(bool, "TF_NEMOCHONK_HEAD_MMA", false);
+     var sh = try family.shards.Shards.open(gpa, io, o.dir);
+     defer sh.deinit();
+@@ -246,7 +247,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+     std.log.info("nemochonk_cuda: ready in {d:.0} ms ({d:.2} GiB VRAM, {s}+mxfp4, ctx={d}, streams={d}, kv={s}, mtp={}, dflash2={}, graphs={})", .{
+         boot_ms,
+         @as(f64, @floatFromInt(total_vram)) / GiB,
+-        "lbf11",
++        if (h.k.?.dense_fp8) "fp8+lbf11" else "lbf11",
+         capacity,
+         streams,
+         if (kv_fp8) "fp8-b32" else "bf16",
+diff --git a/zig/src/families/nemochonk/cuda/weight_types.zig b/zig/src/families/nemochonk/cuda/weight_types.zig
+index 06bcc6dd..38d2c074 100644
+--- a/zig/src/families/nemochonk/cuda/weight_types.zig
++++ b/zig/src/families/nemochonk/cuda/weight_types.zig
+@@ -186,6 +186,7 @@ pub const Owned = struct {
+ };
+ 
+ pub const PackJob = struct {
++    fp8: bool = false,
+     items: [6]TensorLoc = undefined,
+     n_items: u8 = 0,
+     N: u32,
+diff --git a/zig/src/families/nemochonk/cuda/weights.zig b/zig/src/families/nemochonk/cuda/weights.zig
+index c5619a48..52b39cca 100644
+--- a/zig/src/families/nemochonk/cuda/weights.zig
++++ b/zig/src/families/nemochonk/cuda/weights.zig
+@@ -53,6 +53,13 @@ const Builder = struct {
+         try b.jobs.append(b.gpa, .{ .loc = loc, .dst_ptr = dst_ptr, .buf_base = buf_base });
+     }
+ 
++    // Only opt in GDP, shared experts and dense FFNs. Leave the router and heads exact.
++    fn queueProjection(b: *Builder, items: []const TensorLoc, K: u32, dst: *DenseWeight) !void {
++        const before = b.pack_jobs.items.len;
++        try b.queueLbf11(items, K, dst);
++        if (b.pack_jobs.items.len > before) b.pack_jobs.items[before].fp8 = true;
++    }
++
+     fn queueLbf11(b: *Builder, items: []const TensorLoc, K: u32, dst: *DenseWeight) !void {
+         var total_N: u32 = 0;
+         for (items) |it| total_N += it.shape[0];
+@@ -221,8 +228,7 @@ const Builder = struct {
+             const sh = pj.items[0].shard;
+             if (cur_shard) |prev| if (prev != sh) shards.dropShardCache(prev);
+             cur_shard = sh;
+-            const packed_w = try ps.packFromShards(b.owned, shards, pj.items[0..pj.n_items], pj.N, pj.K, h_stage, cpu_stage, d_tmp);
+-            pj.dst.* = .{ .lbf11 = packed_w };
++            pj.dst.* = try ps.packFromShards(b.owned, shards, pj.items[0..pj.n_items], pj.N, pj.K, h_stage, cpu_stage, d_tmp, k.dense_fp8 and pj.fp8);
+         }
+         if (cur_shard) |last| shards.dropShardCache(last);
+         b.pack_jobs.clearRetainingCapacity();
+@@ -373,8 +379,8 @@ fn queueMoe(gpa: std.mem.Allocator, d: *const Driver, c: *const Config, prefix:
+     };
+     try bld.queueLbf11(&.{ gate, dp }, H, &dst.gate_down_fused);
+     try bld.queueLbf11(&.{up}, L, &dst.up_proj);
+-    try bld.queueLbf11(&.{sw1}, H, &dst.shared_w1);
+-    try bld.queueLbf11(&.{sw2}, I, &dst.shared_w2);
++    try bld.queueProjection(&.{sw1}, H, &dst.shared_w1);
++    try bld.queueProjection(&.{sw2}, I, &dst.shared_w2);
+ }
+ 
+ pub const Model = struct {
+@@ -441,8 +447,8 @@ pub const Model = struct {
+                         .dt_bias = try bld.rawTensor(try shards.get(try fmt(&b, "layers.{d}.attention.decay.dt_bias", .{ms}), .bf16, &.{c.gdp_heads})),
+                         .o_norm = try bld.rawTensor(try shards.get(try fmt(&b, "layers.{d}.attention.o_norm.weight", .{ms}), .bf16, &.{od})),
+                     };
+-                    try bld.queueLbf11(&.{ wq, wk, wv, wg, wd, wb }, H, &blk.mixer.gdp.qkvg_fused);
+-                    try bld.queueLbf11(&.{wo}, od, &blk.mixer.gdp.wo);
++                    try bld.queueProjection(&.{ wq, wk, wv, wg, wd, wb }, H, &blk.mixer.gdp.qkvg_fused);
++                    try bld.queueProjection(&.{wo}, od, &blk.mixer.gdp.wo);
+                 },
+                 .dsa => try queueDsa(&c, try fmt(&b, "layers.{d}", .{ms}), spec.has_indexer, shards, &bld, &blk.mixer.dsa),
+             }
+@@ -454,8 +460,8 @@ pub const Model = struct {
+                     blk.ffn_conn = try loadWideConn(shards, &bld, fs, "ffn", c.max_forget);
+                     const w1 = try shards.get(try fmt(&b, "layers.{d}.ffn.ffn.w1.weight", .{fs}), .bf16, &.{ c.dense_inter, H });
+                     const w2 = try shards.get(try fmt(&b, "layers.{d}.ffn.ffn.w2.weight", .{fs}), .bf16, &.{ H, c.dense_inter });
+-                    try bld.queueLbf11(&.{w1}, H, &blk.ffn.dense.w1);
+-                    try bld.queueLbf11(&.{w2}, c.dense_inter, &blk.ffn.dense.w2);
++                    try bld.queueProjection(&.{w1}, H, &blk.ffn.dense.w1);
++                    try bld.queueProjection(&.{w2}, c.dense_inter, &blk.ffn.dense.w2);
+                 },
+                 .moe => {
+                     const fs = spec.ffn_sub;
+@@ -553,7 +559,8 @@ pub const Model = struct {
+         if (m.mtp) |mtp| vram += mtp.moe.experts_lo.len + mtp.moe.experts_hi.len;
+         m.total_vram_bytes = vram;
+ 
+-        std.log.info("nemochonk_cuda: loaded bit-exact LBF11 dense/head + UTF8_64K + native MXFP4 into {d:.2} GiB VRAM ({d} dense slabs)", .{
++        std.log.info("nemochonk_cuda: loaded {s} + UTF8_64K + native MXFP4 into {d:.2} GiB VRAM ({d} dense slabs)", .{
++            if (k.dense_fp8) "FP8 projections + LBF11 head" else "bit-exact LBF11 dense/head",
+             @as(f64, @floatFromInt(vram)) / @as(f64, 1024 * 1024 * 1024),
+             m.owned.bufs.items.len,
+         });
+diff --git a/zig/src/families/nemochonk/cuda/weights_lbf11.zig b/zig/src/families/nemochonk/cuda/weights_lbf11.zig
+index a95f3d64..cfd3d4be 100644
+--- a/zig/src/families/nemochonk/cuda/weights_lbf11.zig
++++ b/zig/src/families/nemochonk/cuda/weights_lbf11.zig
+@@ -113,7 +113,7 @@ pub const PackStage = struct {
+         };
+     }
+ 
+-    // Stream a single or fused BF16 dense matrix from shards into `d_tmp`, pack bit-exact LBF11 into `owned`.
++    // Stream a single or fused BF16 dense matrix from shards into `d_tmp`, pack weights into `owned`.
+     pub fn packFromShards(
+         ps: *PackStage,
+         owned: *Owned,
+@@ -124,7 +124,8 @@ pub const PackStage = struct {
+         h_stage: HostBuffer,
+         cpu_stage: []u8,
+         d_tmp: DeviceBuffer,
+-    ) !Lbf11Weight {
++        fp8: bool,
++    ) !DenseWeight {
+         const cap = @min(h_stage.bytes.len, cpu_stage.len);
+         var off: usize = 0;
+         for (items) |loc| {
+@@ -139,7 +140,18 @@ pub const PackStage = struct {
+             }
+             off += loc.bytes;
+         }
+-        return ps.packFromDevice(owned, Ref.fromBuf(d_tmp), N, K);
++        if (!fp8) return .{ .lbf11 = try ps.packFromDevice(owned, Ref.fromBuf(d_tmp), N, K) };
++        const count = N * K;
++        const q = try owned.allocSlice(count);
++        const scales = try owned.allocSlice(count / 128 * 4);
++        var a = cuda.Args{};
++        a.add(d_tmp.ptr);
++        a.add(q.ptr);
++        a.add(scales.ptr);
++        a.add(count);
++        try cuda.launch.launch(ps.k.fp8_pack, .{ .grid = .{ .x = (count + 511) / 512 }, .block = .{ .x = 128 } }, ps.stream, &a);
++        try ps.stream.synchronize();
++        return .{ .fp8 = .{ .q = .{ .ptr = q.ptr }, .scales = .{ .ptr = scales.ptr }, .N = N, .K = K } };
+     }
+ 
+     // Build exact LBF11 ASCII_32K draft shortlist head + GPU LUT directly from split LBF11 output.weight halves.
+diff --git a/zig/src/platform/environment_nemochonk.zig b/zig/src/platform/environment_nemochonk.zig
+index 5e5dc64c..cf84aa55 100644
+--- a/zig/src/platform/environment_nemochonk.zig
++++ b/zig/src/platform/environment_nemochonk.zig
+@@ -8,6 +8,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_NEMOCHONK_MTP_PROFILE", .scope = .cuda, .kind = .path, .forms = "seven verify times in ms, six conditional probabilities and draft step ms, comma separated" },
+     .{ .name = "TF_NEMOCHONK_MTP", .scope = .metal, .also = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 when MTP weights exist)" },
+     .{ .name = "TF_NEMOCHONK_PRIVATE_EXPERTS", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 1 when host RAM >= 128 GiB)" },
++    .{ .name = "TF_NEMOCHONK_DENSE_FP8", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_NEMOCHONK_HEAD_MMA", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_NEMOCHONK_W2_SPARSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_NEMOCHONK_GRAPHS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1)" },
+@@ -31,6 +32,8 @@ pub fn cases(comptime Case: type) []const Case {
+         .{ .name = "TF_NEMOCHONK_MTP", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_PRIVATE_EXPERTS", .raw = "0", .n = 0 },
+         .{ .name = "TF_NEMOCHONK_PRIVATE_EXPERTS", .raw = "1", .n = 1 },
++        .{ .name = "TF_NEMOCHONK_DENSE_FP8", .raw = "0", .n = 0 },
++        .{ .name = "TF_NEMOCHONK_DENSE_FP8", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_HEAD_MMA", .raw = "0", .n = 0 },
+         .{ .name = "TF_NEMOCHONK_W2_SPARSE", .raw = "0", .n = 0 },
+         .{ .name = "TF_NEMOCHONK_HEAD_MMA", .raw = "1", .n = 1 },

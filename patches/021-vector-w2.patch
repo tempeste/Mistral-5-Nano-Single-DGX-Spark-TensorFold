@@ -1,0 +1,121 @@
+--- a/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
++++ b/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
+@@ -577,11 +577,11 @@
+ template<int M>
+ __device__ __forceinline__ void nc_w2_active(const W2B* x, ExpertPtrs w, W2B* y, unsigned* sm) {
+   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+-  const int output = (blockIdx.x % 6) * 128 + lane * 4;
+-  unsigned* list = sm + warp * 512;
++  // Four neighboring lanes load the 4 x 16-byte blocks of one active neuron.
++  unsigned* list = sm + warp * 1024;
+   unsigned n = 0;
+ #pragma unroll 4
+-  for (int base = 0; base < 4096; base += 256) {
++  for (int base = 0; base < 4096; base += 128) {
+     unsigned i = base + threadIdx.x;
+     unsigned nz = 0;
+ #pragma unroll
+@@ -591,46 +591,55 @@
+     n += __popc(mask);
+   }
+   __syncwarp();
+-  float sum[M][4] = {};
+-#pragma unroll 4
+-  for (unsigned j = 0; j < n; ++j) {
++  float sum[M][32] = {};
++  for (unsigned j = lane/4; j < n; j += 8) {
+     unsigned i = list[j];
+-    unsigned q = reinterpret_cast<const uint16_t*>(w.w2p)[i*192 + output/4];
+-    float sc = nc_e8m0_fp4(w.w2s[i*24 + output/32]);
+-    float2 lo = nc_fp4_pair(q), hi = nc_fp4_pair(q >> 8);
+-#pragma unroll
+-    for (int r = 0; r < M; ++r) {
+-      float a = sc * float(x[r*4096 + i]);
+-      sum[r][0] += a * lo.x; sum[r][1] += a * lo.y;
+-      sum[r][2] += a * hi.x; sum[r][3] += a * hi.y;
++    unsigned block = i*24 + (blockIdx.x%6)*4 + lane%4;
++    uint4 vec = reinterpret_cast<const uint4*>(w.w2p)[block];
++    float sc = nc_e8m0_fp4(w.w2s[block]);
++    float a[M];
++#pragma unroll
++    for(int r=0;r<M;r++) a[r]=sc*float(x[r*4096+i]);
++    unsigned words[4]={vec.x,vec.y,vec.z,vec.w};
++#pragma unroll
++    for(int c=0;c<16;c++){
++      float2 v=nc_fp4_pair(words[c/4]>>(8*(c%4)));
++#pragma unroll
++      for(int r=0;r<M;r++){
++        sum[r][c*2]+=a[r]*v.x;
++        sum[r][c*2+1]+=a[r]*v.y;
++      }
+     }
+   }
+   __syncthreads();
+   auto partial = reinterpret_cast<float*>(sm);
+ #pragma unroll
+-  for (int r = 0; r < M; ++r)
+-#pragma unroll
+-    for (int c = 0; c < 4; ++c)
+-      partial[(r*4+c)*256 + threadIdx.x] = sum[r][c];
+-  __syncthreads();
+-  for (int j = threadIdx.x; j < M*128; j += 256) {
+-    int p = (j/32)*256 + j%32;
+-    float v = 0;
+-#pragma unroll
+-    for (int k = 0; k < 8; ++k) v += partial[p + k*32];
+-    y[(j/128)*768 + output + (j/32)%4] = __float2bfloat16(v);
+-  }
+-  __syncthreads();
+-}
+-
+-extern "C" __global__ void __launch_bounds__(256) nc_xp_w2_sparse_r1(
++  for (int r=0;r<M;r++)
++#pragma unroll
++    for(int c=0;c<32;c++){
++      float v=sum[r][c];
++#pragma unroll
++      for(int d=16;d>=4;d/=2)v+=__shfl_down_sync(~0u,v,d);
++      if(lane<4) partial[r*512+warp*128+lane*32+c]=v;
++    }
++  __syncthreads();
++  for(int j=threadIdx.x;j<M*128;j+=128){
++    float v=0;
++#pragma unroll
++    for(int k=0;k<4;k++)v+=partial[j/128*512+k*128+j%128];
++    y[j/128*768+(blockIdx.x%6)*128+j%128]=W2B(v);
++  }
++  __syncthreads();
++}
++
++extern "C" __global__ void __launch_bounds__(128) nc_xp_w2_sparse_r1(
+     const W2B* act, const ExpertPtrs* table, const unsigned* ids, W2B* out, XpArgs a) {
+   unsigned k = blockIdx.y;
+   if (k >= a.topk || ids[k] == NOWHERE) return;
+   __shared__ unsigned sm[4096];
+   nc_w2_active<1>(act + k*4096, table[ids[k]], out + k*768, sm);
+ }
+-extern "C" __global__ void __launch_bounds__(256) nc_xp_w2_sparse_rp4(
++extern "C" __global__ void __launch_bounds__(128) nc_xp_w2_sparse_rp4(
+     const W2B* act, const ExpertPtrs* table, const unsigned* slots, const unsigned* ns,
+     const unsigned*, W2B* out, XpArgs a) {
+   if (blockIdx.y >= ns[0]) return;
+--- a/zig/src/families/nemochonk/cuda/kernels_seq.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_seq.zig
+@@ -287,7 +287,7 @@
+         args.add(tids.ptr);
+         args.add(xout.ptr);
+         args.add(xa);
+-        if (k.w2_sparse) return launch(k.xp_w2_sparse_r1, .{ .grid = .{ .x = 6, .y = xa.topk }, .block = .{ .x = 256 } }, s, &args);
++        if (k.w2_sparse) return launch(k.xp_w2_sparse_r1, .{ .grid = .{ .x = 6, .y = xa.topk }, .block = .{ .x = 128 } }, s, &args);
+         try launch(k.xp_w2_r1, .{ .grid = .{ .x = (xa.N + 7) / 8, .y = xa.topk }, .block = .{ .x = 128 } }, s, &args);
+     }
+ 
+@@ -359,7 +359,7 @@
+         args.add(xa);
+         if (k.w2_sparse) {
+             const chunks: u32 = if (xa.rows <= 5) 1 else @min(4, (xa.rows + 3) / 4);
+-            return launch(k.xp_w2_sparse_rp4, .{ .grid = .{ .x = 6 * chunks, .y = max_slots }, .block = .{ .x = 256 } }, s, &args);
++            return launch(k.xp_w2_sparse_rp4, .{ .grid = .{ .x = 6 * chunks, .y = max_slots }, .block = .{ .x = 128 } }, s, &args);
+         }
+         const f = if (m4_only) k.xp_w2_rp4_m4 else k.xp_w2_rp4;
+         try launch(f, .{ .grid = .{ .x = (xa.N + 7) / 8, .y = max_slots }, .block = .{ .x = 128 } }, s, &args);

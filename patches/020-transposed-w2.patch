@@ -1,0 +1,351 @@
+--- a/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
++++ b/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
+@@ -516,3 +516,136 @@
+     const uint32_t* __restrict__ pairs, __nv_bfloat16* __restrict__ xout, XpArgs a) {
+   nc_xp_w2_rp4_impl<4u>(act, table, slots, nslots, pairs, xout, a);
+ }
++
++// Nano W2: 4096 input neurons, 768 outputs, one UE8M0 scale per 32 E2M1 weights.
++constexpr unsigned W2P = 4096 * 384, W2S = 4096 * 24;
++__device__ __forceinline__ unsigned nc_round_e2m1(float x) {
++  float a = fabsf(x);
++  // Midpoint ties go to the even code.
++  return (x < 0 ? 8 : 0) | ((a > .25f) + (a >= .75f) + (a > 1.25f) +
++      (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.f));
++}
++
++// Each CTA transposes a 32x32 tile. All inputs are already E2M1 times a power of two.
++// Compare the no-overflow scale and one finer scale, minimizing squared error.
++extern "C" __global__ void nc_w2_transpose(const ExpertPtrs* table, uint8_t* tmp) {
++  const ExpertPtrs w = table[blockIdx.y];
++  tmp += blockIdx.y * (W2P + W2S);
++  unsigned t = threadIdx.x, l = t % 32, i = blockIdx.x / 24, b = blockIdx.x % 24;
++  __shared__ float tile[32][33];
++  unsigned row = t / 8, col = (t % 8) * 4;
++  unsigned g = (b * 32 + row) * 128 + i;
++  unsigned q = reinterpret_cast<const uint16_t*>(w.w2p)[g * 8 + t % 8];
++  float scale = nc_e8m0_fp4(w.w2s[g]);
++#pragma unroll
++  for (int j = 0; j < 2; ++j) {
++    float2 v = nc_fp4_pair(q >> (j * 8));
++    tile[row][col + j*2] = v.x * scale;
++    tile[row][col + j*2+1] = v.y * scale;
++  }
++  __syncthreads();
++#pragma unroll
++  for (int k = 0; k < 32; k += 8) {
++    unsigned c = k + t/32;
++    float v = tile[l][c], peak = fabsf(v);
++    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, d));
++    int e = max(1, int(__float_as_uint(peak) >> 23) - 2);
++    float z = v / nc_e8m0(e);
++    unsigned coarse = nc_round_e2m1(z), fine = nc_round_e2m1(z * 2);
++    float ec = z - nc_fp4_pair(coarse).x * nc_e8m0_fp4(127);
++    float ef = z - nc_fp4_pair(fine).x * nc_e8m0_fp4(126);
++    float delta = ec*ec - ef*ef;
++    for (int d = 16; d; d >>= 1) delta += __shfl_xor_sync(~0u, delta, d);
++    bool use_fine = delta > 0 && e > 1;
++    unsigned code = use_fine ? fine : coarse;
++    unsigned other = __shfl_xor_sync(~0u, code, 1);
++    unsigned group = (i * 32 + c) * 24 + b;
++    if (!(l & 1)) tmp[group * 16 + l/2] = code | (other << 4);
++    if (!l) tmp[W2P + group] = e - use_fine;
++  }
++}
++extern "C" __global__ void nc_w2_copyback(const ExpertPtrs* table, const uint8_t* tmp) {
++  const ExpertPtrs w = table[blockIdx.y];
++  unsigned j = blockIdx.x * 256 + threadIdx.x;
++  if (j >= (W2P + W2S)/16) return;
++  auto src = reinterpret_cast<const uint4*>(tmp + blockIdx.y * (W2P + W2S));
++  auto dst = const_cast<uint8_t*>(j < W2P/16 ? w.w2p : w.w2s);
++  reinterpret_cast<uint4*>(dst)[j < W2P/16 ? j : j-W2P/16] = src[j];
++}
++
++using W2B = __nv_bfloat16;
++template<int M>
++__device__ __forceinline__ void nc_w2_active(const W2B* x, ExpertPtrs w, W2B* y, unsigned* sm) {
++  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
++  const int output = (blockIdx.x % 6) * 128 + lane * 4;
++  unsigned* list = sm + warp * 512;
++  unsigned n = 0;
++#pragma unroll 4
++  for (int base = 0; base < 4096; base += 256) {
++    unsigned i = base + threadIdx.x;
++    unsigned nz = 0;
++#pragma unroll
++    for (int r = 0; r < M; ++r) nz |= __bfloat16_as_ushort(x[r*4096 + i]);
++    unsigned mask = __ballot_sync(~0u, nz & 0x7fff);
++    if (nz & 0x7fff) list[n + __popc(mask & ((1u << lane)-1))] = i;
++    n += __popc(mask);
++  }
++  __syncwarp();
++  float sum[M][4] = {};
++#pragma unroll 4
++  for (unsigned j = 0; j < n; ++j) {
++    unsigned i = list[j];
++    unsigned q = reinterpret_cast<const uint16_t*>(w.w2p)[i*192 + output/4];
++    float sc = nc_e8m0_fp4(w.w2s[i*24 + output/32]);
++    float2 lo = nc_fp4_pair(q), hi = nc_fp4_pair(q >> 8);
++#pragma unroll
++    for (int r = 0; r < M; ++r) {
++      float a = sc * float(x[r*4096 + i]);
++      sum[r][0] += a * lo.x; sum[r][1] += a * lo.y;
++      sum[r][2] += a * hi.x; sum[r][3] += a * hi.y;
++    }
++  }
++  __syncthreads();
++  auto partial = reinterpret_cast<float*>(sm);
++#pragma unroll
++  for (int r = 0; r < M; ++r)
++#pragma unroll
++    for (int c = 0; c < 4; ++c)
++      partial[(r*4+c)*256 + threadIdx.x] = sum[r][c];
++  __syncthreads();
++  for (int j = threadIdx.x; j < M*128; j += 256) {
++    int p = (j/32)*256 + j%32;
++    float v = 0;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) v += partial[p + k*32];
++    y[(j/128)*768 + output + (j/32)%4] = __float2bfloat16(v);
++  }
++  __syncthreads();
++}
++
++extern "C" __global__ void __launch_bounds__(256) nc_xp_w2_sparse_r1(
++    const W2B* act, const ExpertPtrs* table, const unsigned* ids, W2B* out, XpArgs a) {
++  unsigned k = blockIdx.y;
++  if (k >= a.topk || ids[k] == NOWHERE) return;
++  __shared__ unsigned sm[4096];
++  nc_w2_active<1>(act + k*4096, table[ids[k]], out + k*768, sm);
++}
++extern "C" __global__ void __launch_bounds__(256) nc_xp_w2_sparse_rp4(
++    const W2B* act, const ExpertPtrs* table, const unsigned* slots, const unsigned* ns,
++    const unsigned*, W2B* out, XpArgs a) {
++  if (blockIdx.y >= ns[0]) return;
++  __shared__ unsigned sm[4096];
++  slots += blockIdx.y * 3;
++  ExpertPtrs w = table[slots[0]];
++  for (unsigned offset = blockIdx.x / 6 * 4; offset < slots[2]; offset += gridDim.x / 6 * 4) {
++    unsigned first = slots[1] + offset;
++    auto x = act + first*4096;
++    auto y = out + first*768;
++    switch (slots[2] - offset) {
++      case 1: nc_w2_active<1>(x,w,y,sm); break;
++      case 2: nc_w2_active<2>(x,w,y,sm); break;
++      case 3: nc_w2_active<3>(x,w,y,sm); break;
++      default: nc_w2_active<4>(x,w,y,sm); break;
++    }
++  }
++}
+--- a/zig/kernels/cuda/nemochonk/nc_experts_mma.cu
++++ b/zig/kernels/cuda/nemochonk/nc_experts_mma.cu
+@@ -82,7 +82,7 @@
+ }
+ 
+ // Single-buffered XOR-swizzled ldmatrix + cp.async X (ZERO extra SMEM, <=64 regs -> MAX OCCUPANCY!)
+-template <uint32_t TM, uint32_t NTH, bool IS_W1, uint32_t B_IDX>
++template <uint32_t TM, uint32_t NTH, bool IS_W1, uint32_t B_IDX, bool TRANSPOSED = false>
+ __device__ __forceinline__ void nc_xp_mma_fast_impl(
+     const __nv_bfloat16* __restrict__ X, const ExpertPtrs* __restrict__ table,
+     const uint4* __restrict__ tiles, const uint32_t* __restrict__ nslots,
+@@ -125,8 +125,10 @@
+   const uint32_t base_c8 = (NTH == 256u) ? (cq << 1) : (cg << 2);
+   const uint32_t rw_sw = rw & 7u;
+   const bool rw_live = ((n0 + rw) < a.N);
+-  const uint8_t* wp_row = wp_base + static_cast<uint64_t>(rw_live ? (n0 + rw) : 0u) * rowb + half * 8u;
+-  const uint8_t* ws_row = ws_base + static_cast<uint64_t>(rw_live ? (n0 + rw) : 0u) * k_groups;
++  // For W2^T the shared tile is [K,N]. Keep the same vector dequantization
++  // and transpose each 8x8 BF16 fragment in ldmatrix before MMA.
++  const uint8_t* wp_row = wp_base + (TRANSPOSED ? rw * 384u : static_cast<uint64_t>(rw_live ? (n0 + rw) : 0u) * rowb) + half * 8u;
++  const uint8_t* ws_row = ws_base + (TRANSPOSED ? rw * 24u : static_cast<uint64_t>(rw_live ? (n0 + rw) : 0u) * k_groups);
+ 
+   const uint32_t wm = (TM == 16u) ? 0u : ((TM == 32u) ? ((sg >> 2) * 16u) : ((sg >> 1) * 16u));
+   const uint32_t wn = (TM == 16u) ? (sg * 16u) : ((TM == 32u) ? ((sg & 3u) * 16u) : ((sg & 1u) * 32u));
+@@ -149,7 +151,7 @@
+     uint4* row_u4 = sm_w + (rw << 3);
+     if constexpr (NTH == 256u) {
+       if (rw_live) {
+-        const uint32_t g = (k0 >> 5) + cg;
++        const uint32_t g = (TRANSPOSED ? k0 * 24u + (n0 >> 5) : (k0 >> 5)) + cg;
+         nc_xp_fp4_dequant16_swiz(__ldg(reinterpret_cast<const uint2*>(wp_row + g * 16u)), __ldg(ws_row + g), row_u4, base_c8, rw_sw);
+       } else {
+         row_u4[(base_c8 + 0u) ^ rw_sw] = make_uint4(0u, 0u, 0u, 0u);
+@@ -157,7 +159,7 @@
+       }
+     } else {
+       if (rw_live) {
+-        const uint32_t g = (k0 >> 5) + cg;
++        const uint32_t g = (TRANSPOSED ? k0 * 24u + (n0 >> 5) : (k0 >> 5)) + cg;
+         nc_xp_fp4_dequant32_swiz(__ldg(reinterpret_cast<const uint4*>(wp_row + g * 16u)), __ldg(ws_row + g), row_u4, base_c8, rw_sw);
+       } else {
+         row_u4[(base_c8 + 0u) ^ rw_sw] = make_uint4(0u, 0u, 0u, 0u);
+@@ -175,13 +177,19 @@
+       nc_ldmatrix_x4(a0, a1, a2, a3, &sm_x[a_idx0 ^ k8]);
+       {
+         uint32_t b0, b1, b2, b3;
+-        nc_ldmatrix_x4(b0, b1, b2, b3, &sm_w[b_idx0_0 ^ k8]);
++        if constexpr (TRANSPOSED) {
++          const uint32_t kr = (k8 + ((lane >> 3) & 1u)) * 8u + (lane & 7u);
++          nc_ldmatrix_x4_trans(b0, b1, b2, b3, &sm_w[nc_swiz64(kr, (wn >> 3) + (lane >> 4) + 0u)]);
++        } else nc_ldmatrix_x4(b0, b1, b2, b3, &sm_w[b_idx0_0 ^ k8]);
+         nc_mma_m16n8k16_bf16(acc[0], a0, a1, a2, a3, b0, b1);
+         nc_mma_m16n8k16_bf16(acc[1], a0, a1, a2, a3, b2, b3);
+       }
+       if constexpr (NT2 == 2u) {
+         uint32_t b0, b1, b2, b3;
+-        nc_ldmatrix_x4(b0, b1, b2, b3, &sm_w[b_idx0_1 ^ k8]);
++        if constexpr (TRANSPOSED) {
++          const uint32_t kr = (k8 + ((lane >> 3) & 1u)) * 8u + (lane & 7u);
++          nc_ldmatrix_x4_trans(b0, b1, b2, b3, &sm_w[nc_swiz64(kr, (wn >> 3) + (lane >> 4) + 2u)]);
++        } else nc_ldmatrix_x4(b0, b1, b2, b3, &sm_w[b_idx0_1 ^ k8]);
+         nc_mma_m16n8k16_bf16(acc[2], a0, a1, a2, a3, b0, b1);
+         nc_mma_m16n8k16_bf16(acc[3], a0, a1, a2, a3, b2, b3);
+       }
+@@ -263,3 +271,7 @@
+   const uint32_t exp_bf2 = nc_pack_bf2_u32(ref.x * sc, ref.y * sc);
+   if (got != exp_bf2) atomicAdd(mismatches, 1u);
+ }
++
++extern "C" __global__ void __launch_bounds__(128) nc_xp_w2_t_mma16(const __nv_bfloat16* __restrict__ X, const ExpertPtrs* __restrict__ t, const uint4* __restrict__ tl, const uint32_t* __restrict__ ns, __nv_bfloat16* __restrict__ y, XpArgs a) { nc_xp_mma_fast_impl<16u, 128u, false, 0u, true>(X, t, tl, ns, nullptr, y, a); }
++extern "C" __global__ void __launch_bounds__(256) nc_xp_w2_t_mma32(const __nv_bfloat16* __restrict__ X, const ExpertPtrs* __restrict__ t, const uint4* __restrict__ tl, const uint32_t* __restrict__ ns, __nv_bfloat16* __restrict__ y, XpArgs a) { nc_xp_mma_fast_impl<32u, 256u, false, 1u, true>(X, t, tl, ns, nullptr, y, a); }
++extern "C" __global__ void __launch_bounds__(256) nc_xp_w2_t_mma64(const __nv_bfloat16* __restrict__ X, const ExpertPtrs* __restrict__ t, const uint4* __restrict__ tl, const uint32_t* __restrict__ ns, __nv_bfloat16* __restrict__ y, XpArgs a) { nc_xp_mma_fast_impl<64u, 256u, false, 2u, true>(X, t, tl, ns, nullptr, y, a); }
+--- a/zig/src/platform/environment_nemochonk.zig
++++ b/zig/src/platform/environment_nemochonk.zig
+@@ -9,6 +9,7 @@
+     .{ .name = "TF_NEMOCHONK_MTP", .scope = .metal, .also = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 when MTP weights exist)" },
+     .{ .name = "TF_NEMOCHONK_PRIVATE_EXPERTS", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 1 when host RAM >= 128 GiB)" },
+     .{ .name = "TF_NEMOCHONK_HEAD_MMA", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_NEMOCHONK_W2_SPARSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_NEMOCHONK_GRAPHS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_NEMOCHONK_SHORTLIST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_NEMOCHONK_DFLASH2_SHORTLIST", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 1; uses exact BF16 ASCII_64K shortlist inside DFlash2 drafter only)" },
+@@ -31,7 +32,9 @@
+         .{ .name = "TF_NEMOCHONK_PRIVATE_EXPERTS", .raw = "0", .n = 0 },
+         .{ .name = "TF_NEMOCHONK_PRIVATE_EXPERTS", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_HEAD_MMA", .raw = "0", .n = 0 },
++        .{ .name = "TF_NEMOCHONK_W2_SPARSE", .raw = "0", .n = 0 },
+         .{ .name = "TF_NEMOCHONK_HEAD_MMA", .raw = "1", .n = 1 },
++        .{ .name = "TF_NEMOCHONK_W2_SPARSE", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_GRAPHS", .raw = "0", .n = 0 },
+         .{ .name = "TF_NEMOCHONK_GRAPHS", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_SHORTLIST", .raw = "0", .n = 0 },
+--- a/zig/src/families/nemochonk/cuda/kernels.zig
++++ b/zig/src/families/nemochonk/cuda/kernels.zig
+@@ -86,6 +86,7 @@
+     lbf11_pack: Function,
+     lbf11_unpack_bf16: Function,
+     lbf11_gather_lut_bf16: Function,
++    w2_sparse: bool = false,
+     head_mma: bool = false,
+     lbf11: Lbf11GemvSet,
+     lbf11_gate_down: [6]Function,
+@@ -120,6 +121,13 @@
+     dsa_mqa_merge: Function,
+ 
+     xp_w1_r1: Function,
++    w2_transpose: Function,
++    w2_copyback: Function,
++    xp_w2_sparse_r1: Function,
++    xp_w2_sparse_rp4: Function,
++    xp_w2_t_mma16: Function,
++    xp_w2_t_mma32: Function,
++    xp_w2_t_mma64: Function,
+     xp_w2_r1: Function,
+     xp_combine_norm_r1: Function,
+     route_plan: Function,
+@@ -331,6 +339,13 @@
+             .dsa_mqa_attend_fp8 = try m_dsa.function("nc_dsa_mqa_attend_fp8"),
+             .dsa_mqa_merge = try m_dsa.function("nc_dsa_mqa_merge"),
+             .xp_w1_r1 = try m_xp_dec.function("nc_xp_w1_r1"),
++            .w2_transpose = try m_xp_dec.function("nc_w2_transpose"),
++            .w2_copyback = try m_xp_dec.function("nc_w2_copyback"),
++            .xp_w2_sparse_r1 = try m_xp_dec.function("nc_xp_w2_sparse_r1"),
++            .xp_w2_sparse_rp4 = try m_xp_dec.function("nc_xp_w2_sparse_rp4"),
++            .xp_w2_t_mma16 = try m_xp_mma.function("nc_xp_w2_t_mma16"),
++            .xp_w2_t_mma32 = try m_xp_mma.function("nc_xp_w2_t_mma32"),
++            .xp_w2_t_mma64 = try m_xp_mma.function("nc_xp_w2_t_mma64"),
+             .xp_w2_r1 = try m_xp_dec.function("nc_xp_w2_r1"),
+             .xp_combine_norm_r1 = try m_xp_dec.function("nc_xp_combine_norm_r1"),
+             .route_plan = try m_xp_dec.function("nc_route_plan"),
+@@ -554,6 +569,19 @@
+     pub fn xpW1R1(k: *const Kernels, s: Stream, x: Ref, table: Ref, tids: Ref, act: Ref, xa: XpArgs) !void {
+         return seq_ops.xpW1R1(k, s, x, table, tids, act, xa);
+     }
++    // Borrow the unused activation buffer at boot. Each batch finishes reading
++    // the original experts before replacing their contents on the same stream.
++    pub fn transposeW2(k: *const Kernels, s: Stream, table: Ref, tmp: Ref) !void {
++        var e: u32 = 0;
++        while (e < 512) : (e += 8) {
++            var args = Args{};
++            args.add(table.at(e * @sizeOf(ExpertPtrs)).ptr);
++            args.add(tmp.ptr);
++            try launch(k.w2_transpose, .{ .grid = .{ .x = 3072, .y = 8 }, .block = .{ .x = 256 } }, s, &args);
++            try launch(k.w2_copyback, .{ .grid = .{ .x = 408, .y = 8 }, .block = .{ .x = 256 } }, s, &args);
++        }
++    }
++
+     pub fn xpW2R1(k: *const Kernels, s: Stream, act: Ref, table: Ref, tids: Ref, xout: Ref, xa: XpArgs) !void {
+         return seq_ops.xpW2R1(k, s, act, table, tids, xout, xa);
+     }
+--- a/zig/src/families/nemochonk/cuda/kernels_seq.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_seq.zig
+@@ -287,6 +287,7 @@
+         args.add(tids.ptr);
+         args.add(xout.ptr);
+         args.add(xa);
++        if (k.w2_sparse) return launch(k.xp_w2_sparse_r1, .{ .grid = .{ .x = 6, .y = xa.topk }, .block = .{ .x = 256 } }, s, &args);
+         try launch(k.xp_w2_r1, .{ .grid = .{ .x = (xa.N + 7) / 8, .y = xa.topk }, .block = .{ .x = 128 } }, s, &args);
+     }
+ 
+@@ -356,6 +357,10 @@
+         args.add(pairs.ptr);
+         args.add(xout.ptr);
+         args.add(xa);
++        if (k.w2_sparse) {
++            const chunks: u32 = if (xa.rows <= 5) 1 else @min(4, (xa.rows + 3) / 4);
++            return launch(k.xp_w2_sparse_rp4, .{ .grid = .{ .x = 6 * chunks, .y = max_slots }, .block = .{ .x = 256 } }, s, &args);
++        }
+         const f = if (m4_only) k.xp_w2_rp4_m4 else k.xp_w2_rp4;
+         try launch(f, .{ .grid = .{ .x = (xa.N + 7) / 8, .y = max_slots }, .block = .{ .x = 128 } }, s, &args);
+     }
+@@ -389,9 +394,9 @@
+         args.add(xout.ptr);
+         args.add(xa);
+         const f = switch (bucket) {
+-            0 => k.xp_w2_mma16,
+-            1 => k.xp_w2_mma32,
+-            else => k.xp_w2_mma64,
++            0 => if (k.w2_sparse) k.xp_w2_t_mma16 else k.xp_w2_mma16,
++            1 => if (k.w2_sparse) k.xp_w2_t_mma32 else k.xp_w2_mma32,
++            else => if (k.w2_sparse) k.xp_w2_t_mma64 else k.xp_w2_mma64,
+         };
+         const nth: u32 = if (bucket == 0) 128 else 256;
+         try launch(f, .{ .grid = .{ .x = (xa.N + 63) / 64, .y = max_tiles }, .block = .{ .x = nth } }, s, &args);
+--- a/zig/src/families/nemochonk/cuda/serve_engine.zig
++++ b/zig/src/families/nemochonk/cuda/serve_engine.zig
+@@ -191,6 +191,7 @@
+     h.stream = try cuda.Stream.init(d, true);
+     h.k = try family.kernels.Kernels.load(gpa, d);
+ 
++    h.k.?.w2_sparse = try env.read(bool, "TF_NEMOCHONK_W2_SPARSE", false);
+     h.k.?.head_mma = try env.read(bool, "TF_NEMOCHONK_HEAD_MMA", false);
+     var sh = try family.shards.Shards.open(gpa, io, o.dir);
+     defer sh.deinit();
+@@ -215,4 +216,17 @@
+         kv_fp8,
+         !use_dflash2 and (env.read(bool, "TF_NEMOCHONK_LARGE_PREFILL", false) catch false),
+     );
++    if (h.k.?.w2_sparse) {
++        const sc = &h.be_impl.?.scratch;
++        if (c.moe_inter != 4096 or c.latent != 768 or c.experts != 512 or sc.xp_act.len < 8 * 4096 * 408)
++            return error.UnsupportedSparseW2Shape;
++        const model = &h.model.?;
++        const Ref = family.kernels.Ref;
++        for (model.blocks[0..model.ready]) |*blk| {
++            if (blk.ffn == .moe) try h.k.?.transposeW2(h.stream.?, Ref.fromBuf(blk.ffn.moe.table), sc.ref("xp_act"));
++        }
++        if (model.mtp) |*mtp| try h.k.?.transposeW2(h.stream.?, Ref.fromBuf(mtp.moe.table), sc.ref("xp_act"));
++        try h.stream.?.synchronize();
++        std.log.info("nemochonk_cuda: transposed sparse MXFP4 W2 enabled", .{});
++    }
+     const m = h.be_impl.?;

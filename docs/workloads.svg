@@ -3,31 +3,31 @@
 .t{fill:#1f2328}.m{fill:#59636e}.a{fill:#9aa4b0}.b{fill:#ea580c}
 @media (prefers-color-scheme: dark){.t{fill:#e6edf3}.m{fill:#9198a1}.a{fill:#5d6672}.b{fill:#ff7a18}}
 </style>
-<text x="0" y="22" class="t" font-size="17" font-weight="600">Decode by workload: prose, code, and structured JSON (rc8)</text>
+<text x="0" y="22" class="t" font-size="17" font-weight="600">Decode by workload: default Lossless vs opt-in Turbo (rc9)</text>
 <g font-size="13">
 <text x="0" y="62" class="t">C=1, prose</text>
-<rect x="230" y="48" width="290" height="16" rx="3" class="a"/><text x="526" y="61" class="m">37.8 tok/s</text>
-<rect x="230" y="68" width="300" height="16" rx="3" class="b"/><text x="536" y="81" class="t" font-weight="600">39.1 tok/s</text>
+<rect x="230" y="48" width="237" height="16" rx="3" class="a"/><text x="473" y="61" class="m">39.1 tok/s</text>
+<rect x="230" y="68" width="304" height="16" rx="3" class="b"/><text x="540" y="81" class="t" font-weight="600">50.2 tok/s</text>
 
 <text x="0" y="132" class="t">C=1, TypeScript code</text>
-<rect x="230" y="118" width="310" height="16" rx="3" class="a"/><text x="546" y="131" class="m">40.5 tok/s</text>
-<rect x="230" y="138" width="380" height="16" rx="3" class="b"/><text x="616" y="151" class="t" font-weight="600">49.6 tok/s</text>
+<rect x="230" y="118" width="301" height="16" rx="3" class="a"/><text x="537" y="131" class="m">49.6 tok/s</text>
+<rect x="230" y="138" width="383" height="16" rx="3" class="b"/><text x="619" y="151" class="t" font-weight="600">63.1 tok/s</text>
 
 <text x="0" y="202" class="t">C=1, structured JSON</text>
-<rect x="230" y="188" width="425" height="16" rx="3" class="a"/><text x="661" y="201" class="m">55.4 tok/s</text>
-<rect x="230" y="208" width="450" height="16" rx="3" class="b"/><text x="686" y="221" class="t" font-weight="600">58.7 tok/s</text>
+<rect x="230" y="188" width="356" height="16" rx="3" class="a"/><text x="592" y="201" class="m">58.7 tok/s</text>
+<rect x="230" y="208" width="450" height="16" rx="3" class="b"/><text x="686" y="221" class="t" font-weight="600">74.2 tok/s</text>
 
 <text x="0" y="272" class="t">C=8, prose (aggregate)</text>
-<rect x="230" y="258" width="353" height="16" rx="3" class="a"/><text x="589" y="271" class="m">140.3 tok/s</text>
-<rect x="230" y="278" width="331" height="16" rx="3" class="b"/><text x="567" y="291" class="t" font-weight="600">131.4 tok/s</text>
+<rect x="230" y="258" width="257" height="16" rx="3" class="a"/><text x="493" y="271" class="m">131.4 tok/s</text>
+<rect x="230" y="278" width="318" height="16" rx="3" class="b"/><text x="554" y="291" class="t" font-weight="600">162.6 tok/s</text>
 
 <text x="0" y="342" class="t">C=8, code / JSON (agg.)</text>
-<rect x="230" y="328" width="441" height="16" rx="3" class="a"/><text x="677" y="341" class="m">175.4 tok/s</text>
-<rect x="230" y="348" width="450" height="16" rx="3" class="b"/><text x="686" y="361" class="t" font-weight="600">178.9 tok/s</text>
+<rect x="230" y="328" width="350" height="16" rx="3" class="a"/><text x="586" y="341" class="m">175.4 / 178.9 tok/s</text>
+<rect x="230" y="348" width="450" height="16" rx="3" class="b"/><text x="686" y="361" class="t" font-weight="600">190.5 / 230.1</text>
 </g>
 <g font-size="12">
-<rect x="0" y="402" width="12" height="12" rx="2" class="a"/><text x="18" y="413" class="m">Low-think (reasoning_effort: low) — bottom pair compares C=8 no-think code (175.4) vs JSON (178.9)</text>
-<rect x="0" y="422" width="12" height="12" rx="2" class="b"/><text x="18" y="433" class="m">No-think (enable_thinking: false) — C=1 3-run median (512 tok), C=8 8-stream decode (384 tok/stream)</text>
-<text x="0" y="458" class="m">PRESET=8x400k on 1× DGX Spark. Wall C=8 no-think: 130.1 prose, 163.9 code, 171.6 JSON (C=8 low-think: 155.6 code, 170.9 JSON).</text>
+<rect x="0" y="402" width="12" height="12" rx="2" class="a"/><text x="18" y="413" class="m">Default Lossless (100% exact LBF11 BF16 dense/head + native MXFP4)</text>
+<rect x="0" y="422" width="12" height="12" rx="2" class="b"/><text x="18" y="433" class="m">Opt-in Turbo (TF_NEMOCHONK_DENSE_FP8=1 TF_NEMOCHONK_W2_SPARSE=1 TF_NEMOCHONK_ADAPTIVE_TOPK=0)</text>
+<text x="0" y="458" class="m">PRESET=8x400k on 1× DGX Spark (no-think, greedy temp=0, 512 tok C=1 / 384 tok C=8). Turbo C=8 wall: 160.6 prose, 182.0 code, 217.4 JSON.</text>
 </g>
 </svg>
