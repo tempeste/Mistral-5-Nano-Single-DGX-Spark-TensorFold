@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Serve Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview) with TensorFold on a single DGX Spark (GB10, 121 GiB UMA).
 # Presets:
-#   PRESET=8x1m       (default) 8 x 1,048,576 FP8 KV (8.39M KV tokens), batched MTP, 4 GiB prompt cache (~98.1 GiB VRAM, ~10-13 GiB MemAvailable)
-#   PRESET=8x400k     8 x 409,600 FP8 KV (3.28M KV tokens), batched MTP, 8 GiB prompt cache (~74.8 GiB VRAM, ~38 GiB MemAvailable)
-#   PRESET=1x1m-mtp   1 x 1,048,576 FP8 KV, calibrated depth-4 MTP, 4 GiB prompt cache (~59 GiB VRAM, ~54 GiB MemAvailable)
+#   PRESET=8x1m       (default) 8 x 1,048,576 FP8 KV (8.39M KV tokens), --no-drafts, 4 GiB prompt cache (~98.1 GiB VRAM, ~13 GiB MemAvailable)
+#   PRESET=8x400k     8 x 409,600 FP8 KV (3.28M KV tokens), batched MTP, native Pixtral vision ON, 8 GiB prompt cache (~79.1 GiB VRAM Turbo, ~29 GiB MemAvailable)
+#   PRESET=1x1m-mtp   1 x 1,048,576 FP8 KV, calibrated depth-4 MTP, native Pixtral vision ON, 4 GiB prompt cache (~62 GiB VRAM, ~51 GiB MemAvailable)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
 PRESET="${PRESET:-8x1m}"
-IMAGE="${IMAGE:-tensorfold-mistral5-nano:rc9}"
+IMAGE="${IMAGE:-tensorfold-mistral5-nano:rc10}"
 CONTAINER_NAME="${CONTAINER_NAME:-mistral5-nano-tf}"
 MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/NemoChonk-Nano-95B-A7B-Preview}"
 SERVED_NAME="${SERVED_NAME:-Mistral-5-Nano}"
@@ -18,9 +18,9 @@ KV_FP8="${TF_NEMOCHONK_KV_FP8:-1}"
 DEFAULT_MTP_PROFILE="35.33045,38.53044,41.37293,44.49243,47.55389,52.48473,55.78204,0.67986,0.51529,0.54046,0.39927,0.39474,0.41176,1.57989"
 
 case "$PRESET" in
-  8x1m)     CONTEXT="${CONTEXT:-1048576}"; PARALLEL="${PARALLEL:-8}"; PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-4}"; DRAFT_FLAG="${DRAFT_FLAG:---no-drafts}" ;;
-  8x400k)   CONTEXT="${CONTEXT:-409600}";  PARALLEL="${PARALLEL:-8}"; PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-8}"; DRAFT_FLAG="${DRAFT_FLAG:-}" ;;
-  1x1m-mtp) CONTEXT="${CONTEXT:-1048576}"; PARALLEL="${PARALLEL:-1}"; PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-4}"; DRAFT_FLAG="${DRAFT_FLAG:-}" ;;
+  8x1m)     CONTEXT="${CONTEXT:-1048576}"; PARALLEL="${PARALLEL:-8}"; PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-4}"; DRAFT_FLAG="${DRAFT_FLAG:---no-drafts}"; VISION="${VISION:-0}" ;;
+  8x400k)   CONTEXT="${CONTEXT:-409600}";  PARALLEL="${PARALLEL:-8}"; PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-8}"; DRAFT_FLAG="${DRAFT_FLAG:-}";            VISION="${VISION:-1}" ;;
+  1x1m-mtp) CONTEXT="${CONTEXT:-1048576}"; PARALLEL="${PARALLEL:-1}"; PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-4}"; DRAFT_FLAG="${DRAFT_FLAG:-}";            VISION="${VISION:-1}" ;;
   *) echo "Unknown PRESET=$PRESET (expected 8x1m | 8x400k | 1x1m-mtp)" >&2; exit 2 ;;
 esac
 
@@ -36,6 +36,7 @@ mkdir -p "$PWD/cache/nv" "$PWD/logs"
 
 EXTRA_ARGS=()
 [[ -n "$DRAFT_FLAG" ]] && EXTRA_ARGS+=("$DRAFT_FLAG")
+[[ "$VISION" == "1" ]] && EXTRA_ARGS+=(--vision)
 [[ -n "${TENSORFOLD_API_KEY:-}" ]] && EXTRA_ARGS+=(--require-api-key)
 
 docker run -d --name "$CONTAINER_NAME" \

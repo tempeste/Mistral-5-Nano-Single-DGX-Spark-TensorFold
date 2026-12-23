@@ -2,16 +2,17 @@
 
 ![Mistral 5 Nano on one DGX Spark with TensorFold](docs/hero.png)
 
-**8 conversations of up to 1,048,576 tokens (8.39M KV)** on a single NVIDIA DGX Spark (GB10 SM12.1, 121 GiB UMA, TP=1) with **two modes in one image**:
+**8 conversations of up to 1,048,576 tokens (8.39M KV)** plus **native Pixtral 30-layer ViT vision** on a single NVIDIA DGX Spark (GB10 SM12.1, 121 GiB UMA, TP=1) with **two modes in one image**:
 - **Default (Lossless weights):** Exact LBF11 BF16 dense/head + native MXFP4 routed experts (`~90%` of GB10's 215 GB/s lossless memory-bandwidth roofline).
 - **Opt-in Turbo (`TF_NEMOCHONK_DENSE_FP8=1 TF_NEMOCHONK_W2_SPARSE=1 TF_NEMOCHONK_ADAPTIVE_TOPK=0`):** Per-128-weight FP8 on heavy dense projections (`cos = 0.99966`, keeping `lm_head`, attention, and router in BF16) + load-time transposed `W2^T` `ReLU²`-sparse MXFP4 MoE (`cos = 0.99936`, skipping ~65–75% of zero expert `W2` reads) + full exact top-10 routing.
 
 ## At a Glance (1× DGX Spark, TP=1)
 
-| Metric | Stock TensorFold | Default Lossless (`rc9`) | Opt-in Turbo (`rc9`) | Notes |
+| Metric | Stock TensorFold | Default Lossless (`rc10`) | Opt-in Turbo (`rc10`) | Notes |
 | --- | ---: | ---: | ---: | --- |
-| Context pool (`PRESET=8x1m`) | `8 × 256K` | **`8 × 1,048,576`** | **`8 × 1,048,576`** | `98.1 GiB` VRAM, `~13 GiB` free (`--no-drafts`) |
-| Interactive preset (`PRESET=8x400k`) | — | **`8 × 409,600`** | **`8 × 409,600`** | `76–77 GiB` VRAM, `~33 GiB` free (batched MTP) |
+| Context pool (`PRESET=8x1m`) | `8 × 256K` | **`8 × 1,048,576`** | **`8 × 1,048,576`** | `98.1 GiB` VRAM, `~13 GiB` free (`--no-drafts`; pass `VISION=1` if needed) |
+| Interactive preset (`PRESET=8x400k`) | — | **`8 × 409,600`** | **`8 × 409,600`** | `79.1 GiB` VRAM Turbo w/ vision + batched MTP (`~29 GiB` free) |
+| Native Vision (Pixtral 30-layer ViT) | Unsupported (CUDA) | **Supported (`--vision`)** | **Supported (`--vision`)** | Up to `1540×1540`, 4 images/req, zero idle scratch VRAM |
 | Decode `C=1` (prose / code / JSON) | `26.0 tok/s` | **`39.1 / 49.6 / 58.7`** | **`50.2 / 63.1 / 74.2`** | Turbo peaks at **`74.6 tok/s`** (`68.9` low-think JSON) |
 | Decode `C=8` (prose / code / JSON) | `109.8 tok/s` | **`131.4 / 175.4 / 178.9`** | **`162.6 / 190.5 / 230.1`** | Turbo `C=8` JSON wall: **`217.4 tok/s`** |
 | Cold real-code prefill (`cached=0`) | `1,783–2,168` | **`2,782–3,010 tok/s`** | **`2,782–3,010 tok/s`** | Opt-in `TF_NEMOCHONK_LARGE_PREFILL=1` |
@@ -34,7 +35,7 @@ huggingface-cli download mistralai/NemoChonk-Nano-95B-A7B-Preview \
 ### 2. Build the container image
 
 ```bash
-docker build -t tensorfold-mistral5-nano:rc9 .
+docker build -t tensorfold-mistral5-nano:rc10 .
 ```
 
 ### 3. Run a preset
@@ -43,14 +44,14 @@ docker build -t tensorfold-mistral5-nano:rc9 .
 # Default Lossless + 8 x 1,048,576 FP8 KV (8.39M KV tokens, --no-drafts, ~98.1 GiB VRAM, ~13 GiB free)
 PRESET=8x1m ./start.sh
 
-# Default Lossless + Fast Interactive (8 x 409,600 FP8 KV + batched MTP + 8,192-row prefill, ~77.1 GiB VRAM)
+# Default Lossless + Fast Interactive + Native Vision (8 x 409,600 FP8 KV + batched MTP + --vision)
 PRESET=8x400k TF_NEMOCHONK_LARGE_PREFILL=1 ./start.sh
 
-# Opt-in Turbo (up to 74.2 C=1 / 230.1 C=8, full exact top-10 routing, ~76.1 GiB VRAM, ~33 GiB free)
+# Opt-in Turbo + Native Vision (up to 74.2 C=1 / 230.1 C=8, full exact top-10 routing, ~79.1 GiB VRAM, ~29 GiB free)
 PRESET=8x400k TF_NEMOCHONK_LARGE_PREFILL=1 \
   TF_NEMOCHONK_DENSE_FP8=1 TF_NEMOCHONK_W2_SPARSE=1 TF_NEMOCHONK_ADAPTIVE_TOPK=0 ./start.sh
 
-# Single-stream 1M context + Turbo:
+# Single-stream 1M context + Turbo + Native Vision:
 PRESET=1x1m-mtp TF_NEMOCHONK_LARGE_PREFILL=1 \
   TF_NEMOCHONK_DENSE_FP8=1 TF_NEMOCHONK_W2_SPARSE=1 TF_NEMOCHONK_ADAPTIVE_TOPK=0 ./start.sh
 
@@ -58,7 +59,7 @@ PRESET=1x1m-mtp TF_NEMOCHONK_LARGE_PREFILL=1 \
 ./stop.sh
 ```
 
-> Set `TF_NEMOCHONK_KV_FP8=0` for pure BF16 KV cache (fits up to `8 × 256K` on 1× Spark).
+> Set `VISION=0` to disable the Pixtral vision encoder (~3.1 GiB VRAM), or `TF_NEMOCHONK_KV_FP8=0` for pure BF16 KV cache (fits up to `8 × 256K` on 1× Spark).
 
 ## GB10 121 GiB UMA Safety Rules (Built into `start.sh`)
 
@@ -99,6 +100,7 @@ DGX Spark shares 121 GiB unified memory between CUDA and Ubuntu. `start.sh` enfo
 | `020-transposed-w2.patch` | Opt-in `TF_NEMOCHONK_W2_SPARSE=1` (default `0`): transposes MXFP4 `W2` from `[L, I]` to `[I, L]` at load time (`cos = 0.99936`, zero extra VRAM) so 82% zero `ReLU²` neurons skip ~65–75% of `W2` reads. |
 | `021-vector-w2.patch` | Vectorized `W2^T` sparse kernel (`r=5` `W2` `6.29 → 2.92 ms`, `r=16` `W2` `16.10 → 6.91 ms`, `-9.47 ms` whole 16-row graph). |
 | `022-opt-in-dense-fp8.patch` | Opt-in `TF_NEMOCHONK_DENSE_FP8=1` (default `0`): per-128-weight FP8 on heavy dense projections (`cos = 0.99966`, `-1 GiB` VRAM), keeping `lm_head`, attention, and router in BF16. |
+| `023-pixtral-cuda-vision.patch` | Native SM12.1 CUDA Pixtral 30-layer ViT vision encoder (`--vision`, images up to `1540×1540`, `2×2` patch merge, 2D RoPE, bidirectional FlashAttention, zero idle scratch VRAM), rebased from [`ashhart/TensorFold#11344`](https://github.com/ashhart/TensorFold/pull/11344) by `@cantkow`. |
 
 ## Detailed Benchmarks & Quality Verification
 
@@ -125,7 +127,6 @@ DGX Spark shares 121 GiB unified memory between CUDA and Ubuntu. `start.sh` enfo
 
 - **[Mistral AI](https://mistral.ai) & [NVIDIA](https://www.nvidia.com) (Nemotron Coalition):** For releasing `mistralai/NemoChonk-Nano-95B-A7B-Preview` (Mistral 5 Nano).
 - **[Ash Hart / TensorFold](https://github.com/ashhart/TensorFold):** For building the native Zig/CUDA TensorFold engine (`tensorfold-nemochonk`), LBF11 lossless BF16 packing, and reviewing/merging our upstream fixes ([#11342](https://github.com/ashhart/TensorFold/pull/11342), [#11343](https://github.com/ashhart/TensorFold/pull/11343)).
+- **[@cantkow](https://github.com/cantkow):** For authoring the SM12.1 CUDA Pixtral 30-layer ViT vision encoder in [`ashhart/TensorFold#11344`](https://github.com/ashhart/TensorFold/pull/11344), which powers native image input in this recipe (`023-pixtral-cuda-vision.patch`).
 - **[MiaAI-Lab](https://x.com/MiaAI_lab):** For inspiring the `ReLU²`-sparse MXFP4 MoE (`W2^T`) + FP8 dense direction and the prose/code/structured-JSON decode benchmark split.
 - **[Ping Labs (`pingdotgg/t3code`)](https://github.com/pingdotgg/t3code):** For the public TypeScript codebase used as our long-context corpus and execution-graded PR benchmark.
-
-> **Note:** Vision is currently unsupported by `nemochonk/cuda` (text-only).
