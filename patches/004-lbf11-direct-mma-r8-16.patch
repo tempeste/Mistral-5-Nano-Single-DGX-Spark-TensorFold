@@ -1,0 +1,41 @@
+diff --git a/zig/src/families/nemochonk/cuda/kernels_dense.zig b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+index 907fa6d4..04f011b9 100644
+--- a/zig/src/families/nemochonk/cuda/kernels_dense.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+@@ -164,7 +164,11 @@ pub const Ops = struct {
+                 try launch(f, .{ .grid = .{ .x = (da.N + rpb - 1) / rpb }, .block = .{ .x = 128 } }, s, &args);
+             },
+             .lbf11 => |p| {
+-                // Keep r=1..16 on 0-ULP register GEMV so concurrent/draft verify matches r=1 bit-for-bit.
++                // Direct LBF11 Tensor Core MMA for r=8..16 (10-16% faster at r=8, 2.2-2.4x faster at r=12..16).
++                if (da.rows >= 8 and da.rows <= 16 and da.K % 256 == 0 and da.N >= 64) {
++                    try lbf11Mma(k, s, x, p, y, out_f32, da);
++                    return;
++                }
+                 if (da.rows >= 17 and da.K % 64 == 0) {
+                     if (tmp_bf16) |tmp| {
+                         try lbf11UnpackBf16(k, s, p, tmp);
+@@ -274,6 +278,23 @@ pub const Ops = struct {
+                         return;
+                     }
+                 }
++                if (ga.rows >= 8 and ga.rows <= 16 and ga.K % 256 == 0) {
++                    var args = Args{};
++                    args.add(x.ptr);
++                    args.add(p.sm.ptr);
++                    args.add(p.bp.ptr);
++                    args.add(p.esc_off.ptr);
++                    args.add(p.esc.ptr);
++                    args.add(y_gate.ptr);
++                    args.add(y_down.ptr);
++                    args.add(ga);
++                    args.add(p.e_base);
++                    try launch(k.lbf11.mma_gd, .{
++                        .grid = .{ .x = (total_N + 15) / 16, .y = (ga.rows + 15) / 16 },
++                        .block = .{ .x = 256 },
++                    }, s, &args);
++                    return;
++                }
+                 const bi = rbBucket(ga.rows);
+                 if (bi <= 5 and (ga.K >> 8) >= 4 and ((ga.K >> 8) % 4) == 0) {
+                     var args = Args{};

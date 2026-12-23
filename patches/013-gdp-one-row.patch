@@ -1,0 +1,15 @@
+diff --git a/zig/src/families/nemochonk/cuda/kernels_dense.zig b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+index 82dea1c..ebde99d 100644
+--- a/zig/src/families/nemochonk/cuda/kernels_dense.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+@@ -211,7 +211,9 @@ pub const Ops = struct {
+                         return;
+                     }
+                 }
+-                const use_1rw = (bi <= 4 and da.N <= 4096);
++                // GB10 GDP input projection: a single output per warp reduces register pressure.
++                const gdp_one = !out_f32 and da.K == 3072 and da.N == 18528 and da.rows >= 2 and da.rows <= 5;
++                const use_1rw = (bi <= 4 and da.N <= 4096) or gdp_one;
+                 const f = if (use_1rw)
+                     (if (out_f32) k.lbf11.f32_1rw[bi] else k.lbf11.bf16_1rw[bi])
+                 else

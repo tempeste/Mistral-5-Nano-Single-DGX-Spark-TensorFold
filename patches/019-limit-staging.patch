@@ -1,0 +1,99 @@
+diff --git a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+--- a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
++++ b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+@@ -275,7 +275,7 @@
+ }
+ 
+ // Eight warps per block, 16 input rows and 8 or 16 output channels.
+-template <typename OutT, bool GATE_DOWN, uint32_t BN = 16, bool STAGE = false>
++template <typename OutT, bool GATE_DOWN, uint32_t BN = 16, bool PREFETCH = false, bool STAGE = false>
+ __device__ __forceinline__ void nc_lbf11_mma_impl(
+     const __nv_bfloat16* __restrict__ X,
+     const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+@@ -306,17 +306,26 @@
+   const uint32_t a_idx0 = nc_swiz256(lane & 15u, lane >> 4);
+   const uint32_t b_idx0 = nc_swiz256((sg & 1u) * 8u + (lane & 7u), (lane >> 3) & 1u);
+ 
+-  // Dense launches use full tiles. Gate tail lanes read column n0. Each warp holds the next packed group.
+-  NcPackedGroup next_group[BN / 8u];
+-  if constexpr (STAGE) {
+-#pragma unroll
+-    for (unsigned i = 0; i < BN / 8u; ++i) {
+-      const unsigned ng = n0 + sg + i * 8;
+-      next_group[i] = nc_read_group(sm, bp, esc_off, uint64_t(GATE_DOWN && ng >= N ? n0 : ng) * G, lane);
+-    }
+-  }
++  // The N=4096 and N=4736 verify launches have no partial eight-column tile.
++  static_assert(!STAGE || BN == 8);
++  NcPackedGroup next_group;
++  if constexpr (STAGE)
++    next_group = nc_read_group(sm, bp, esc_off, uint64_t(n0 + sg) * G, lane);
+   for (uint32_t g = 0u; g < G; ++g) {
+     const uint32_t k0 = g << 8;
++    if constexpr (PREFETCH) {
++      if (g + 1u < G) {
++#pragma unroll
++        for (uint32_t p = 0; p < BN / 8u; ++p) {
++          const uint32_t ng = n0 + sg * (BN / 8u) + p;
++          if (ng < N) {
++            const uint64_t next = static_cast<uint64_t>(ng) * G + g + 1u;
++            if ((lane & 15u) == 0u) asm volatile("prefetch.global.L1 [%0];" :: "l"(sm + next * 256u + lane * 8u));
++            if (!lane) asm volatile("prefetch.global.L1 [%0];" :: "l"(bp + next * 24u));
++          }
++        }
++      }
++    }
+ #pragma unroll
+     for (uint32_t it = 0u; it < 2u; ++it) {
+       const uint32_t idx = tid + it * 256u;
+@@ -332,12 +341,10 @@
+ #pragma unroll
+     for (uint32_t p = 0u; p < BN / 8u; ++p) {
+       if constexpr (STAGE) {
+-        const unsigned col = sg + p * 8;
+-        const unsigned ng = n0 + col;
+-        const NcPackedGroup current = next_group[p];
++        const NcPackedGroup current = next_group;
+         if (g + 1 < G)
+-          next_group[p] = nc_read_group(sm, bp, esc_off, uint64_t(GATE_DOWN && ng >= N ? n0 : ng) * G + g + 1, lane);
+-        sm_w[nc_swiz256(col, lane)] = nc_unpack_group(current, esc, lane, lane_mask, e_base);
++          next_group = nc_read_group(sm, bp, esc_off, uint64_t(n0 + sg) * G + g + 1, lane);
++        sm_w[nc_swiz256(sg, lane)] = nc_unpack_group(current, esc, lane, lane_mask, e_base);
+       } else {
+         const uint32_t rloc = sg * (BN / 8u) + p;
+         const uint32_t ng = n0 + rloc;
+@@ -404,14 +411,14 @@
+     const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc,
+     float* __restrict__ Y_gate, __nv_bfloat16* __restrict__ Y_down,
+     GateDownArgs a, uint32_t e_base) {
+-  nc_lbf11_mma_impl<float, true, 8, true>(X, sm, bp, eo, esc, Y_gate, Y_down, a.K, a.N_gate + a.N_down, a.N_gate, a.N_down, a.rows, a.K, a.N_gate, 0.0f, e_base);
++  nc_lbf11_mma_impl<float, true, 8>(X, sm, bp, eo, esc, Y_gate, Y_down, a.K, a.N_gate + a.N_down, a.N_gate, a.N_down, a.rows, a.K, a.N_gate, 0.0f, e_base);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) nc_lbf11_mma_n8(
+     const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+     const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, __nv_bfloat16* __restrict__ Y,
+     DenseArgs a, uint32_t e_base) {
+-  nc_lbf11_mma_impl<__nv_bfloat16, false, 8, true>(X, sm, bp, eo, esc, Y, nullptr, a.K, a.N, 0u, 0u, a.rows, a.x_stride, a.y_stride, a.clamp_scale, e_base);
++  nc_lbf11_mma_impl<__nv_bfloat16, false, 8, false, true>(X, sm, bp, eo, esc, Y, nullptr, a.K, a.N, 0u, 0u, a.rows, a.x_stride, a.y_stride, a.clamp_scale, e_base);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) nc_lbf11_mma_ahead(
+diff --git a/zig/src/families/nemochonk/cuda/kernels_dense.zig b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+--- a/zig/src/families/nemochonk/cuda/kernels_dense.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+@@ -130,10 +130,11 @@
+     }
+ 
+     pub fn lbf11Mma(k: anytype, s: Stream, x: Ref, p: Lbf11Weight, y: Ref, out_f32: bool, da: DenseArgs) !void {
+-        // Stage the next packed group on the verify projections.
++        // More independent blocks for shared W1 and the DSA input projection.
+         const verify = !out_f32 and da.rows >= 8 and da.rows <= 16;
+-        const narrow = verify and da.K == 3072 and (da.N == 4096 or da.N == 4736 or da.N == 12288);
+-        const ahead = verify and da.N == 3072 and (da.K == 768 or da.K == 1536 or da.K == 4096 or da.K == 12288);
++        const narrow = verify and da.K == 3072 and (da.N == 4096 or da.N == 4736);
++        const ahead = verify and ((da.N == 3072 and (da.K == 4096 or da.K == 12288)) or
++            (da.N == 12288 and da.K == 3072));
+         const tile: u32 = if (narrow) 8 else 16;
+         const f = if (out_f32) k.lbf11.mma_f32 else if (narrow) k.lbf11.mma_n8 else if (ahead) k.lbf11.mma_ahead else k.lbf11.mma_bf16;
+         var args = Args{};

@@ -1,0 +1,84 @@
+diff --git a/zig/kernels/cuda/nemochonk/nc_gdp_dec.cu b/zig/kernels/cuda/nemochonk/nc_gdp_dec.cu
+index cf77eb9..8f77810 100644
+--- a/zig/kernels/cuda/nemochonk/nc_gdp_dec.cu
++++ b/zig/kernels/cuda/nemochonk/nc_gdp_dec.cu
+@@ -1,7 +1,7 @@
+ #include "nc_gdp_common.cuh"
+ 
+ // 1. SINGLE-DISPATCH FUSED DECODE KERNEL (conv1d + SiLU + 3-Householder state + gate + o_norm) Grid: (24 heads
+-extern "C" __global__ void __launch_bounds__(512) nc_gdp_dec(
++__device__ __forceinline__ void nc_gdp_dec_impl(
+     const __nv_bfloat16* __restrict__ qkvg,
+     __nv_bfloat16* __restrict__ y,
+     const GdpSeg* __restrict__ segs,
+@@ -104,6 +104,8 @@ extern "C" __global__ void __launch_bounds__(512) nc_gdp_dec(
+     }
+   }
+ 
++  // Consume retained decay factors in every warp before reusing the log.
++  if (seg.kept && !commit) __syncthreads();
+   const float neg_A = -expf(__bfloat162float(w.A_log[h]));
+   const float dt_b = __bfloat162float(w.dt_bias[h]);
+ 
+@@ -236,6 +238,28 @@ extern "C" __global__ void __launch_bounds__(512) nc_gdp_dec(
+   }
+ }
+ 
++extern "C" __global__ void __launch_bounds__(512) nc_gdp_dec(
++    const __nv_bfloat16* __restrict__ qkvg,
++    __nv_bfloat16* __restrict__ y,
++    const GdpSeg* __restrict__ segs,
++    GdpState base,
++    GdpWeights w,
++    GdpArgs a) {
++  nc_gdp_dec_impl(qkvg, y, segs, base, w, a);
++}
++
++// Keep two blocks resident, using shared memory for spills on CUDA 13.
++extern "C" __global__ void __launch_bounds__(512, 2) nc_gdp_dec_batch(
++    const __nv_bfloat16* __restrict__ qkvg,
++    __nv_bfloat16* __restrict__ y,
++    const GdpSeg* __restrict__ segs,
++    GdpState base,
++    GdpWeights w,
++    GdpArgs a) {
++  asm volatile (".pragma \"enable_smem_spilling\";");
++  nc_gdp_dec_impl(qkvg, y, segs, base, w, a);
++}
++
+ // 2. 96-BLOCK (48-SM SATURATED) COMMITTED DECODE (nseg == 1, commit, kept == 0, rows <= 4)! Stage A
+ extern "C" __global__ void __launch_bounds__(128) nc_gdp_dec4_commit(
+     const __nv_bfloat16* __restrict__ qkvg,
+diff --git a/zig/src/families/nemochonk/cuda/kernels.zig b/zig/src/families/nemochonk/cuda/kernels.zig
+index e853918..e464243 100644
+--- a/zig/src/families/nemochonk/cuda/kernels.zig
++++ b/zig/src/families/nemochonk/cuda/kernels.zig
+@@ -93,6 +93,7 @@ pub const Kernels = struct {
+     draft_top4_softmax: Function,
+ 
+     gdp_dec: Function,
++    gdp_dec_batch: Function,
+     gdp_dec4_commit: Function,
+     gdp_onorm_tail: Function,
+     gdp_conv: Function,
+@@ -300,6 +301,7 @@ pub const Kernels = struct {
+             .lbf11_lmhead_argmax_join = try m_lg.function("nc_lbf11_lmhead_argmax_join"),
+             .draft_top4_softmax = try m_lg.function("nc_draft_top4_softmax"),
+             .gdp_dec = try m_gdp_dec.function("nc_gdp_dec"),
++            .gdp_dec_batch = try m_gdp_dec.function("nc_gdp_dec_batch"),
+             .gdp_dec4_commit = try m_gdp_dec.function("nc_gdp_dec4_commit"),
+             .gdp_onorm_tail = try m_gdp_dec.function("nc_gdp_onorm_tail"),
+             .gdp_conv = try m_gdp_dec.function("nc_gdp_conv"),
+diff --git a/zig/src/families/nemochonk/cuda/kernels_seq.zig b/zig/src/families/nemochonk/cuda/kernels_seq.zig
+index 25323b6..d7a6b67 100644
+--- a/zig/src/families/nemochonk/cuda/kernels_seq.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_seq.zig
+@@ -60,7 +60,7 @@ pub const Ops = struct {
+         args.add(gst);
+         args.add(gw);
+         args.add(ga);
+-        try launch(k.gdp_dec, .{ .grid = .{ .x = 24, .y = nseg }, .block = .{ .x = 512 } }, s, &args);
++        try launch(if (nseg == 8) k.gdp_dec_batch else k.gdp_dec, .{ .grid = .{ .x = 24, .y = nseg }, .block = .{ .x = 512 } }, s, &args);
+     }
+ 
+     pub fn gdpDec4Commit(k: anytype, s: Stream, qkvg: Ref, gdp_u: Ref, o_norm: Ref, y: Ref, gseg: Ref, gst: GdpState, gw: GdpWeights, ga: GdpArgs) !void {

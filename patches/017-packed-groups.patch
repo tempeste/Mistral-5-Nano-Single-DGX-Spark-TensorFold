@@ -1,0 +1,213 @@
+diff --git a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+--- a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
++++ b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+@@ -25,13 +25,22 @@
+ }
+ 
+ // Decode 8 exact BF16 weights directly into packed uint4 (8x BF16, zero float ops, memcmp == 0!).
+-__device__ __forceinline__ uint4 nc_lbf11_dec8_bf8(
+-    const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+-    const uint32_t* __restrict__ esc_off, const uint8_t* __restrict__ esc,
+-    uint64_t blk, uint32_t lane, uint32_t lane_mask, uint32_t e_base) {
+-  const uint2 sm2 = __ldg(reinterpret_cast<const uint2*>(sm + blk * 256u + lane * 8u));
+-  const uint32_t my_bp = (lane < 24u) ? __ldg(bp + blk * 24u + lane) : 0u;
+-  const uint8_t* ep = esc + __ldg(esc_off + blk);
++struct NcPackedGroup {
++  uint2 bits;
++  unsigned planes, offset;
++};
++
++__device__ __forceinline__ NcPackedGroup nc_read_group(
++    const uint8_t* sm, const unsigned* bp, const unsigned* off, uint64_t b, unsigned lane) {
++  return {__ldg(reinterpret_cast<const uint2*>(sm + b * 256 + lane * 8)),
++          lane < 24 ? __ldg(bp + b * 24 + lane) : 0, __ldg(off + b)};
++}
++
++__device__ __forceinline__ uint4 nc_unpack_group(
++    NcPackedGroup v, const uint8_t* esc, unsigned lane, unsigned lane_mask, unsigned e_base) {
++  const auto sm2 = v.bits;
++  const auto my_bp = v.planes;
++  const auto* ep = esc + v.offset;
+   uint32_t p[4];
+ #pragma unroll
+   for (uint32_t e = 0u; e < 8u; ++e) {
+@@ -51,12 +60,55 @@
+   return make_uint4(p[0], p[1], p[2], p[3]);
+ }
+ 
++__device__ __forceinline__ uint4 nc_lbf11_dec8_bf8(
++    const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ esc_off, const uint8_t* __restrict__ esc,
++    uint64_t blk, uint32_t lane, uint32_t lane_mask, uint32_t e_base) {
++  return nc_unpack_group(nc_read_group(sm, bp, esc_off, blk, lane), esc, lane, lane_mask, e_base);
++}
++
+ __device__ __forceinline__ float nc_sk_dot8(float4 x0, float4 x1, const float (&w)[8], float acc) {
+   acc = fmaf(x0.x, w[0], acc); acc = fmaf(x0.y, w[1], acc);
+   acc = fmaf(x0.z, w[2], acc); acc = fmaf(x0.w, w[3], acc);
+   acc = fmaf(x1.x, w[4], acc); acc = fmaf(x1.y, w[5], acc);
+   acc = fmaf(x1.z, w[6], acc); acc = fmaf(x1.w, w[7], acc);
+   return acc;
++}
++
++// One K group per warp for latent up, three for gate/down.
++template <unsigned R, bool Gate>
++__device__ __forceinline__ void nc_lbf11_fixed(
++    const __nv_bfloat16* X, const uint8_t* sm, const uint32_t* bp, const uint32_t* eo, const uint8_t* esc,
++    float* gate, __nv_bfloat16* y, uint32_t base) {
++  constexpr unsigned S = Gate ? 4 : 3, G = Gate ? 12 : 3;
++  const unsigned n = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
++  __shared__ float part[S][R];
++  float acc[R] = {};
++#pragma unroll
++  for (unsigned i = 0; i < G / S; ++i) {
++    const unsigned g = warp * (G / S) + i;
++    float w[8];
++    nc_lbf11_sk_dec8_f(sm, bp, eo, esc, n * G + g, lane, (1u << lane) - 1, base, w);
++#pragma unroll
++    for (unsigned r = 0; r < R; ++r) {
++      const auto v = __ldg(reinterpret_cast<const uint4*>(X) + (r * G + g) * 32 + lane);
++      acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(v.x, v.y)), nc_bf16x4(make_uint2(v.z, v.w)), w, acc[r]);
++    }
++  }
++#pragma unroll
++  for (unsigned r = 0; r < R; ++r) {
++    const float v = nc_warp_sum(acc[r]);
++    if (!lane) part[warp][r] = v;
++  }
++  __syncthreads();
++  if (!warp && lane < R) {
++    float v = part[0][lane] + part[1][lane];
++    if constexpr (Gate) {
++      v += part[2][lane] + part[3][lane];
++      if (n < 512) gate[lane * 512 + n] = v;
++      else y[lane * 768 + n - 512] = __float2bfloat16(v);
++    } else y[lane * 3072 + n] = __float2bfloat16(v + part[2][lane]);
++  }
+ }
+ 
+ // 1. INTRA-BLOCK SPLIT-K LBF11 GEMV: 1 output row/block, SK warps split G=K/256 blocks (zero extra metadata!).
+@@ -66,6 +118,11 @@
+     const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+     const uint32_t* __restrict__ esc_off, const uint8_t* __restrict__ esc,
+     OutT* __restrict__ Y, DenseArgs a, uint32_t e_base) {
++  if constexpr (SK == 3 && RB >= 2 && RB <= 5) {
++    if (a.K == 768 && a.N == 3072 && a.rows == RB && a.x_stride == 768 &&
++        a.y_stride == 3072 && a.clamp_scale == 0.0f)
++      return nc_lbf11_fixed<RB, false>(X, sm, bp, esc_off, esc, nullptr, Y, e_base);
++  }
+   __shared__ float part[SK][RB];
+   const uint32_t n = blockIdx.x;
+   if (n >= a.N) return;
+@@ -148,6 +205,10 @@
+     const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc,
+     float* __restrict__ Y_gate, __nv_bfloat16* __restrict__ Y_down,
+     GateDownArgs a, uint32_t e_base) {
++  if constexpr (RB >= 2 && RB <= 5) {
++    if (a.K == 3072 && a.N_gate == 512 && a.N_down == 768 && a.rows == RB)
++      return nc_lbf11_fixed<RB, true>(X, sm, bp, eo, esc, Y_gate, Y_down, e_base);
++  }
+   __shared__ float part[4][RB];
+   const uint32_t total_N = a.N_gate + a.N_down;
+   const uint32_t n = blockIdx.x;
+@@ -214,7 +275,7 @@
+ }
+ 
+ // Eight warps per block, 16 input rows and 8 or 16 output channels.
+-template <typename OutT, bool GATE_DOWN, uint32_t BN = 16, bool PREFETCH = false>
++template <typename OutT, bool GATE_DOWN, uint32_t BN = 16, bool STAGE = false>
+ __device__ __forceinline__ void nc_lbf11_mma_impl(
+     const __nv_bfloat16* __restrict__ X,
+     const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+@@ -245,21 +306,17 @@
+   const uint32_t a_idx0 = nc_swiz256(lane & 15u, lane >> 4);
+   const uint32_t b_idx0 = nc_swiz256((sg & 1u) * 8u + (lane & 7u), (lane >> 3) & 1u);
+ 
++  // Dense launches use full tiles. Gate tail lanes read column n0. Each warp holds the next packed group.
++  NcPackedGroup next_group[BN / 8u];
++  if constexpr (STAGE) {
++#pragma unroll
++    for (unsigned i = 0; i < BN / 8u; ++i) {
++      const unsigned ng = n0 + sg + i * 8;
++      next_group[i] = nc_read_group(sm, bp, esc_off, uint64_t(GATE_DOWN && ng >= N ? n0 : ng) * G, lane);
++    }
++  }
+   for (uint32_t g = 0u; g < G; ++g) {
+     const uint32_t k0 = g << 8;
+-    if constexpr (PREFETCH) {
+-      if (g + 1u < G) {
+-#pragma unroll
+-        for (uint32_t p = 0; p < BN / 8u; ++p) {
+-          const uint32_t ng = n0 + sg * (BN / 8u) + p;
+-          if (ng < N) {
+-            const uint64_t next = static_cast<uint64_t>(ng) * G + g + 1u;
+-            if ((lane & 15u) == 0u) asm volatile("prefetch.global.L1 [%0];" :: "l"(sm + next * 256u + lane * 8u));
+-            if (!lane) asm volatile("prefetch.global.L1 [%0];" :: "l"(bp + next * 24u));
+-          }
+-        }
+-      }
+-    }
+ #pragma unroll
+     for (uint32_t it = 0u; it < 2u; ++it) {
+       const uint32_t idx = tid + it * 256u;
+@@ -274,11 +331,20 @@
+     // One or two output channels per warp, with the same ordered MMA chain.
+ #pragma unroll
+     for (uint32_t p = 0u; p < BN / 8u; ++p) {
+-      const uint32_t rloc = sg * (BN / 8u) + p;
+-      const uint32_t ng = n0 + rloc;
+-      sm_w[nc_swiz256(rloc, lane)] = (ng < N)
+-          ? nc_lbf11_dec8_bf8(sm, bp, esc_off, esc, static_cast<uint64_t>(ng) * G + g, lane, lane_mask, e_base)
+-          : make_uint4(0u, 0u, 0u, 0u);
++      if constexpr (STAGE) {
++        const unsigned col = sg + p * 8;
++        const unsigned ng = n0 + col;
++        const NcPackedGroup current = next_group[p];
++        if (g + 1 < G)
++          next_group[p] = nc_read_group(sm, bp, esc_off, uint64_t(GATE_DOWN && ng >= N ? n0 : ng) * G + g + 1, lane);
++        sm_w[nc_swiz256(col, lane)] = nc_unpack_group(current, esc, lane, lane_mask, e_base);
++      } else {
++        const uint32_t rloc = sg * (BN / 8u) + p;
++        const uint32_t ng = n0 + rloc;
++        sm_w[nc_swiz256(rloc, lane)] = (ng < N)
++            ? nc_lbf11_dec8_bf8(sm, bp, esc_off, esc, static_cast<uint64_t>(ng) * G + g, lane, lane_mask, e_base)
++            : make_uint4(0u, 0u, 0u, 0u);
++      }
+     }
+     nc_cp_async_wait<0>();
+     __syncthreads();
+@@ -338,14 +404,14 @@
+     const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc,
+     float* __restrict__ Y_gate, __nv_bfloat16* __restrict__ Y_down,
+     GateDownArgs a, uint32_t e_base) {
+-  nc_lbf11_mma_impl<float, true, 8>(X, sm, bp, eo, esc, Y_gate, Y_down, a.K, a.N_gate + a.N_down, a.N_gate, a.N_down, a.rows, a.K, a.N_gate, 0.0f, e_base);
++  nc_lbf11_mma_impl<float, true, 8, true>(X, sm, bp, eo, esc, Y_gate, Y_down, a.K, a.N_gate + a.N_down, a.N_gate, a.N_down, a.rows, a.K, a.N_gate, 0.0f, e_base);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) nc_lbf11_mma_n8(
+     const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+     const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, __nv_bfloat16* __restrict__ Y,
+     DenseArgs a, uint32_t e_base) {
+-  nc_lbf11_mma_impl<__nv_bfloat16, false, 8>(X, sm, bp, eo, esc, Y, nullptr, a.K, a.N, 0u, 0u, a.rows, a.x_stride, a.y_stride, a.clamp_scale, e_base);
++  nc_lbf11_mma_impl<__nv_bfloat16, false, 8, true>(X, sm, bp, eo, esc, Y, nullptr, a.K, a.N, 0u, 0u, a.rows, a.x_stride, a.y_stride, a.clamp_scale, e_base);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) nc_lbf11_mma_ahead(
+diff --git a/zig/src/families/nemochonk/cuda/kernels_dense.zig b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+--- a/zig/src/families/nemochonk/cuda/kernels_dense.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+@@ -130,11 +130,10 @@
+     }
+ 
+     pub fn lbf11Mma(k: anytype, s: Stream, x: Ref, p: Lbf11Weight, y: Ref, out_f32: bool, da: DenseArgs) !void {
+-        // More independent blocks for shared W1 and the DSA input projection.
++        // Stage the next packed group on the verify projections.
+         const verify = !out_f32 and da.rows >= 8 and da.rows <= 16;
+-        const narrow = verify and da.K == 3072 and (da.N == 4096 or da.N == 4736);
+-        const ahead = verify and ((da.N == 3072 and (da.K == 4096 or da.K == 12288)) or
+-            (da.N == 12288 and da.K == 3072));
++        const narrow = verify and da.K == 3072 and (da.N == 4096 or da.N == 4736 or da.N == 12288);
++        const ahead = verify and da.N == 3072 and (da.K == 768 or da.K == 1536 or da.K == 4096 or da.K == 12288);
+         const tile: u32 = if (narrow) 8 else 16;
+         const f = if (out_f32) k.lbf11.mma_f32 else if (narrow) k.lbf11.mma_n8 else if (ahead) k.lbf11.mma_ahead else k.lbf11.mma_bf16;
+         var args = Args{};

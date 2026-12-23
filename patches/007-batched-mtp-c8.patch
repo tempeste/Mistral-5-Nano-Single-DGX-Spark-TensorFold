@@ -1,0 +1,152 @@
+diff --git a/zig/src/families/nemochonk/cuda/backend_helpers.zig b/zig/src/families/nemochonk/cuda/backend_helpers.zig
+index 085154a5..2b2e37d7 100644
+--- a/zig/src/families/nemochonk/cuda/backend_helpers.zig
++++ b/zig/src/families/nemochonk/cuda/backend_helpers.zig
+@@ -28,6 +28,14 @@ pub const mtp_window_costs = [_]lanes.config.Cost{
+     .{ .width = 6, .ms = 40.30 },
+     .{ .width = 7, .ms = 42.50 },
+     .{ .width = 8, .ms = 44.50 },
++    .{ .width = 9, .ms = 51.00 },
++    .{ .width = 10, .ms = 54.50 },
++    .{ .width = 11, .ms = 58.00 },
++    .{ .width = 12, .ms = 61.31 },
++    .{ .width = 13, .ms = 62.60 },
++    .{ .width = 14, .ms = 63.80 },
++    .{ .width = 15, .ms = 65.00 },
++    .{ .width = 16, .ms = 66.20 },
+ };
+ pub const mtp_prior = [_]f64{ 0.56, 0.36, 0.24, 0.16 };
+ 
+@@ -116,7 +124,8 @@ pub fn modelFacts(streams: u32, logits_rows_max: u32, max_rows: usize, use_mtp:
+         f.speculate_early = false;
+         f.plain_guard = true;
+         f.drafts = 3;
++        f.draft_streams = true;
+-        f.mtp_step_ms = 1.50;
++        f.mtp_step_ms = 0.40;
+         f.window_costs = &mtp_window_costs;
+         f.draft_prior = &mtp_prior;
+     }
+diff --git a/zig/src/families/nemochonk/cuda/backend.zig b/zig/src/families/nemochonk/cuda/backend.zig
+index e4ef25f0..8f22c811 100644
+--- a/zig/src/families/nemochonk/cuda/backend.zig
++++ b/zig/src/families/nemochonk/cuda/backend.zig
+@@ -525,6 +525,118 @@ pub const CudaBackend = struct {
+             return;
+         }
+         const H: usize = m.model.c.hidden;
++        const h_bytes: usize = H * 2;
++
++        // Fast batched multi-slot MTP path for concurrent decode (requests.len > 1, depth <= 1).
++        if (requests.len > 1 and requests.len <= 16 and m.model.head.draft_lm_head != null and m.model.head.draft_lut != null) {
++            var can_batch = true;
++            var total_rows: u32 = 0;
++            for (requests) |r| {
++                if (r.depth > 1) {
++                    can_batch = false;
++                    break;
++                }
++                const sr: u32 = if (r.rows) |rows| @intCast(rows.len) else 1;
++                if (sr == 0 or total_rows + sr > 16) {
++                    can_batch = false;
++                    break;
++                }
++                total_rows += sr;
++            }
++            if (can_batch and total_rows > 0) {
++                var sync_ids_all: [16]u32 = undefined;
++                var mr_all: [16]kernels.DsaRow = undefined;
++                var req_slots: [16]u32 = undefined;
++                var req_next_pos: [16]u32 = undefined;
++                var score_row: [16]u32 = undefined;
++                var score_slot: [16]u32 = undefined;
++                var n_score: u32 = 0;
++                var row_off: u32 = 0;
++                var max_pos: u32 = 0;
++                var oob = false;
++
++                for (requests, 0..) |r, ri| {
++                    const slot = try m.find(r.stream);
++                    req_slots[ri] = slot;
++                    const rec = &m.slots[slot];
++                    var sr: u32 = 0;
++                    var mtp_start: u32 = rec.mtp_pos;
++                    if (r.rows == null) {
++                        const tok0: u32 = if (r.first) |f| switch (f) {
++                            .value => |v| v,
++                            .handle => |h| try read(ptr, h),
++                        } else if (r.follow.len > 0) r.follow[0] else return error.NemochonkDraftArgs;
++                        sync_ids_all[row_off] = tok0;
++                        try m.scratch.h_final.upload(@as(usize, row_off) * h_bytes, m.hLastBytes(slot));
++                        sr = 1;
++                        mtp_start = if (r.start > 0) @as(u32, @intCast(r.start)) - 1 else 0;
++                    } else {
++                        const rows = r.rows.?;
++                        if (rows.len == 0 or rows.len != r.follow.len or rows.len > window) return error.NemochonkDraftArgs;
++                        sr = @intCast(rows.len);
++                        @memcpy(sync_ids_all[row_off .. row_off + sr], r.follow);
++                        const slot_base_ptr = try m.slot_verify_h.at(@as(usize, slot) * window * h_bytes);
++                        for (rows, 0..) |row_idx, j| {
++                            if (row_idx >= window) return error.NemochonkDraftArgs;
++                            try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(
++                                m.scratch.h_final.ptr + @as(usize, row_off + @as(u32, @intCast(j))) * h_bytes,
++                                slot_base_ptr + @as(usize, row_idx) * h_bytes,
++                                h_bytes,
++                                m.stream.handle,
++                            ), "cuMemcpyDtoDAsync");
++                        }
++                        mtp_start = @intCast(r.start);
++                    }
++                    if (mtp_start + sr + r.depth > m.state.limits.max_ctx) {
++                        oob = true;
++                        break;
++                    }
++                    for (0..sr) |j| {
++                        mr_all[row_off + @as(u32, @intCast(j))] = .{ .slot = slot, .pos = mtp_start + @as(u32, @intCast(j)) };
++                    }
++                    max_pos = @max(max_pos, mtp_start + sr - 1);
++                    req_next_pos[ri] = mtp_start + sr;
++                    if (r.depth == 1) {
++                        score_row[n_score] = row_off + sr - 1;
++                        score_slot[n_score] = slot;
++                        n_score += 1;
++                    } else {
++                        rec.held_count = 0;
++                        rec.held_is_tree = false;
++                    }
++                    row_off += sr;
++                }
++                if (!oob) {
++                    try m.scratch.uploadMtpMeta(sync_ids_all[0..row_off], mr_all[0..row_off], m.stream);
++                    try forward.encodeMtpEx(m.model, m.k, &m.state, &m.scratch, m.stream, m.scratch.ref("mtp_sync_ids"), m.scratch.ref("h_final"), m.scratch.ref("mtp_mrows"), m.scratch.ref("mtp_h_out"), null, row_off, max_pos);
++                    if (n_score > 0) {
++                        for (0..n_score) |si| {
++                            try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(m.scratch.mtp_h_in.ptr + si * h_bytes, m.scratch.mtp_h_out.ptr + @as(usize, score_row[si]) * h_bytes, h_bytes, m.stream.handle), "cuMemcpyDtoDAsync");
++                        }
++                        const dh_full = m.model.head.draft_lm_head.?;
++                        const dv: u32 = if (m.scratch.draft_vocab > 0 and m.scratch.draft_vocab <= dh_full.rows()) m.scratch.draft_vocab else dh_full.rows();
++                        const dh = dh_full.sliceRows(0, dv);
++                        try m.k.dense(m.stream, m.scratch.ref("mtp_h_in"), dh, m.scratch.ref("logits"), true, .{ .K = @intCast(H), .N = dv, .rows = n_score, .x_stride = @intCast(H), .y_stride = dv });
++                        try m.k.draftTop4Softmax(m.stream, m.scratch.ref("logits"), m.model.head.draft_lut, m.scratch.ref("draft_top4"), n_score, dv, dv);
++                        const h_top = m.scratch.h_draft_top4.slice(kernels.DraftTop4Out);
++                        try m.d.check(m.d.api.cuMemcpyDtoHAsync_v2(h_top.ptr, m.scratch.draft_top4.ptr, @as(usize, n_score) * @sizeOf(kernels.DraftTop4Out), m.stream.handle), "cuMemcpyDtoHAsync");
++                        try m.stream.synchronize();
++                        for (0..n_score) |si| {
++                            const rec = &m.slots[score_slot[si]];
++                            rec.held[0] = h_top[si].ids[0];
++                            rec.held_count = 1;
++                            rec.held_is_tree = false;
++                        }
++                    } else {
++                        try m.stream.synchronize();
++                    }
++                    for (0..requests.len) |ri| {
++                        m.slots[req_slots[ri]].mtp_pos = req_next_pos[ri];
++                    }
++                    return;
++                }
++            }
++        }
+ 
+         for (requests) |r| {
+             const slot = try m.find(r.stream);

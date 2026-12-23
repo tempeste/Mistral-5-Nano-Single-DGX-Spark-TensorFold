@@ -1,0 +1,46 @@
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -134,9 +134,32 @@
+     scanned: usize = 0, // the stripped text to here held no close or call opener start
+ };
+ 
++/// Tekken v15 can skip the entire thought block and start with a tool call.
++/// Only match at the very start, before stripping any explicit [THINK].
++pub fn directMistralCall(m: Markers, text: []const u8) bool {
++    return std.mem.eql(u8, m.close, mistral_markers.close) and std.mem.startsWith(u8, text, "[TOOL_CALLS]");
++}
++
++test "Mistral direct calls skip thinking but quoted calls stay inside it" {
++    const a = std.testing.allocator;
++    const calls_text = "[TOOL_CALLS]read[ARGS]{}[TOOL_CALLS]grep[ARGS]{}";
++    for (0..calls_text.len + 1) |n| {
++        const part = try splitThinkingAt(a, calls_text[0..n], false, mistral_markers, .pending, null);
++        try std.testing.expectEqualStrings("", part.reasoning);
++    }
++    const direct = try splitThinkingAt(a, calls_text, true, mistral_markers, .pending, null);
++    try std.testing.expectEqualStrings(calls_text, direct.answer);
++    try std.testing.expectEqualStrings("", direct.reasoning);
++    const hidden = try splitThinkingAt(a, "[THINK]" ++ calls_text, true, mistral_markers, .pending, null);
++    try std.testing.expectEqualStrings("", hidden.answer);
++    const closed = try splitThinking(a, "[THINK]" ++ calls_text ++ "[/THINK]ok", true, mistral_markers);
++    try std.testing.expectEqualStrings("ok", closed.answer);
++}
++
+ /// As `splitThinking`, but the close marker is the model's own close token: the reasoning ends at that token's bytes.
+ pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Markers, close: Close, scan: ?*SplitScan) Allocator.Error!Split {
+     const o = openersOf(m);
++    if (directMistralCall(m, full)) return .{ .reasoning = "", .answer = full };
+     var text = full;
+     var at: ?usize = switch (close) {
+         .spelled, .pending => null,
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -531,7 +531,7 @@
+             .prompt_tokens = prompt_len,
+             .cached_tokens = cached_tokens.within(m.cached, prompt_len),
+             .completion_tokens = g.collected.items.len,
+-            .reasoning_tokens = if (native) |n| n.reasoning_tokens else reply_text.reasoningCount(g.collected.items, think_end),
++            .reasoning_tokens = if (native) |n| n.reasoning_tokens else if (reply_text.directMistralCall(g.srv.markers, visible)) 0 else reply_text.reasoningCount(g.collected.items, think_end),
+             .remote_prefix = m.stats.remote_prefix > 0,
+             .runtime = .{ .object = runtime },
+             .speculative = .{ .object = spec },

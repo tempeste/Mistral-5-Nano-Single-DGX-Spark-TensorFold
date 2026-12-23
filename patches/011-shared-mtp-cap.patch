@@ -1,0 +1,32 @@
+diff --git a/zig/src/families/nemochonk/cuda/serve_engine.zig b/zig/src/families/nemochonk/cuda/serve_engine.zig
+index 70969c2..88f6ae8 100644
+--- a/zig/src/families/nemochonk/cuda/serve_engine.zig
++++ b/zig/src/families/nemochonk/cuda/serve_engine.zig
+@@ -243,6 +243,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+     var prior: [6]f64 = undefined;
+     if (use_mtp) {
+         model_facts.drafts = try env.read(u32, "TF_NEMOCHONK_MTP_DEPTH", 3);
++        if (try env.read(bool, "TF_NEMOCHONK_BATCH_ONE", false)) model_facts.shared_mtp_cap = 1;
+         if (fixed) {
+             model_facts.copy_drafts = false;
+             model_facts.context_copies = false;
+diff --git a/zig/src/platform/environment_nemochonk.zig b/zig/src/platform/environment_nemochonk.zig
+index fbed4b6..64236c6 100644
+--- a/zig/src/platform/environment_nemochonk.zig
++++ b/zig/src/platform/environment_nemochonk.zig
+@@ -1,6 +1,7 @@
+ const Rule = @import("environment.zig").Rule;
+ 
+ pub const rules = [_]Rule{
++    .{ .name = "TF_NEMOCHONK_BATCH_ONE", .scope = .cuda, .kind = .flag, .forms = "limit MTP to one draft per shared stream (default 0)" },
+     .{ .name = "TF_NEMOCHONK_MTP_DEPTH", .scope = .cuda, .kind = .u32, .min = 1, .max = 6, .forms = "maximum MTP depth from 1 to 6 (default 3)" },
+     .{ .name = "TF_NEMOCHONK_MTP_FIXED", .scope = .cuda, .kind = .flag, .forms = "force solo depth and disable copies for calibration (default 0)" },
+     .{ .name = "TF_NEMOCHONK_MTP_PROFILE", .scope = .cuda, .kind = .path, .forms = "seven verify times in ms, six conditional probabilities and draft step ms, comma separated" },
+@@ -18,6 +19,7 @@ pub const rules = [_]Rule{
+ 
+ pub fn cases(comptime Case: type) []const Case {
+     return &.{
++        .{ .name = "TF_NEMOCHONK_BATCH_ONE", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_MTP_DEPTH", .raw = "6", .n = 6 },
+         .{ .name = "TF_NEMOCHONK_MTP_FIXED", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_MTP", .raw = "0", .n = 0 },

@@ -1,0 +1,104 @@
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index 3897019..d87f460 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -82,6 +82,7 @@ pub const Rule = struct {
+     k: Constants = .{},
+     prior: []const f64,
+     most_drafts: u32,
++    fixed_solo: bool = false,
+     shared_cap: u32 = 0, // Model.shared_mtp_cap: most a shared round chains a stream; a lone one chains most_drafts (0: off)
+     family_costs: *const Table,
+     shared_costs: *const Table,
+@@ -228,6 +229,7 @@ pub const Rule = struct {
+     pub fn depth(r: *Rule, who: Who) !i64 {
+         const most = @min(@as(i64, r.most_drafts), who.draft_room - 1);
+         if (most <= 0) return 0;
++        if (r.fixed_solo) return most;
+         if (r.confidence_floor != null and !who.sampled and !r.k.floor_rates) return most;
+         const p = try r.rates(who);
+         if (r.family_costs.empty()) {
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index a1c93cd..c004503 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -279,6 +279,7 @@ fn sharedCounts(e: *Engine, a: std.mem.Allocator, plans: []Plan, fixed: []const
+ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     @import("shared_copy.zig").admit(e.cfg.plain_streams, plans);
+     if (e.trim) |t| return trimmed(e, plans, t);
++    if (e.rule.fixed_solo and plans.len == 1 and plans[0].count() < e.cfg.batch_rows) return;
+     const a = e.arena.allocator();
+     const fixed = try a.alloc(u32, plans.len);
+     const probs = try a.alloc([]const f64, plans.len);
+diff --git a/zig/src/families/nemochonk/cuda/serve_engine.zig b/zig/src/families/nemochonk/cuda/serve_engine.zig
+index e1cf1d2..70969c2 100644
+--- a/zig/src/families/nemochonk/cuda/serve_engine.zig
++++ b/zig/src/families/nemochonk/cuda/serve_engine.zig
+@@ -237,11 +237,42 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+     });
+ 
+     const active_backend = if (h.drafted) |*dr| dr.backend() else m.backend();
+-    const model_facts = if (h.drafted) |*dr| dr.facts(m.facts()) else m.facts();
+-    const max_drafts: u32 = if (use_dflash2) family.backend.window - 1 else if (use_mtp) 3 else 0;
++    var model_facts = if (h.drafted) |*dr| dr.facts(m.facts()) else m.facts();
++    const fixed = use_mtp and try env.read(bool, "TF_NEMOCHONK_MTP_FIXED", false);
++    var costs: [7]lanes.config.Cost = undefined;
++    var prior: [6]f64 = undefined;
++    if (use_mtp) {
++        model_facts.drafts = try env.read(u32, "TF_NEMOCHONK_MTP_DEPTH", 3);
++        if (fixed) {
++            model_facts.copy_drafts = false;
++            model_facts.context_copies = false;
++        }
++        const key = "TF_NEMOCHONK_MTP_PROFILE";
++        if (try env.path(key, @import("sys").getenv(key))) |profile| {
++            var fields = std.mem.splitScalar(u8, profile, ',');
++            var values: [14]f64 = undefined;
++            for (&values) |*value| {
++                value.* = try std.fmt.parseFloat(f64, fields.next() orelse return error.InvalidEnvironment);
++                if (!std.math.isFinite(value.*) or value.* <= 0) return error.InvalidEnvironment;
++            }
++            if (fields.next() != null) return error.InvalidEnvironment;
++            for (&costs, 0..) |*cost, i| cost.* = .{ .width = @intCast(i + 1), .ms = values[i] };
++            for (&prior, 0..) |*prob, i| {
++                prob.* = values[7 + i];
++                if (prob.* > 1) return error.InvalidEnvironment;
++            }
++            // Preserve the full 16-row shared table from the batched MTP patch.
++            model_facts.shared_costs = model_facts.window_costs;
++            model_facts.window_costs = &costs;
++            model_facts.draft_prior = &prior;
++            model_facts.mtp_step_ms = values[13];
++        }
++    }
++    const max_drafts: u32 = if (use_dflash2) family.backend.window - 1 else if (use_mtp) model_facts.drafts else 0;
+     h.config = try lanes.Config.init(gpa, model_facts, family.backend.window, max_drafts);
+     h.clock = .{ .io = io };
+     h.core = lanes.Engine.init(gpa, &h.config.?, active_backend, h.clock.clock());
++    h.core.?.rule.fixed_solo = fixed;
+ 
+     const policy = if (use_dflash2)
+         "Mistral 5 Nano native CUDA SM12.1 (bit-exact LBF11 BF16 dense/head + exact BF16 KV + native MXFP4 experts + DFlash2 + CUDA Graphs)"
+diff --git a/zig/src/platform/environment_nemochonk.zig b/zig/src/platform/environment_nemochonk.zig
+index 9a530ce..fbed4b6 100644
+--- a/zig/src/platform/environment_nemochonk.zig
++++ b/zig/src/platform/environment_nemochonk.zig
+@@ -1,6 +1,9 @@
+ const Rule = @import("environment.zig").Rule;
+ 
+ pub const rules = [_]Rule{
++    .{ .name = "TF_NEMOCHONK_MTP_DEPTH", .scope = .cuda, .kind = .u32, .min = 1, .max = 6, .forms = "maximum MTP depth from 1 to 6 (default 3)" },
++    .{ .name = "TF_NEMOCHONK_MTP_FIXED", .scope = .cuda, .kind = .flag, .forms = "force solo depth and disable copies for calibration (default 0)" },
++    .{ .name = "TF_NEMOCHONK_MTP_PROFILE", .scope = .cuda, .kind = .path, .forms = "seven verify times in ms, six conditional probabilities and draft step ms, comma separated" },
+     .{ .name = "TF_NEMOCHONK_MTP", .scope = .metal, .also = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 when MTP weights exist)" },
+     .{ .name = "TF_NEMOCHONK_PRIVATE_EXPERTS", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 1 when host RAM >= 128 GiB)" },
+     .{ .name = "TF_NEMOCHONK_HEAD_MMA", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
+@@ -15,6 +18,8 @@ pub const rules = [_]Rule{
+ 
+ pub fn cases(comptime Case: type) []const Case {
+     return &.{
++        .{ .name = "TF_NEMOCHONK_MTP_DEPTH", .raw = "6", .n = 6 },
++        .{ .name = "TF_NEMOCHONK_MTP_FIXED", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_MTP", .raw = "0", .n = 0 },
+         .{ .name = "TF_NEMOCHONK_MTP", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_PRIVATE_EXPERTS", .raw = "0", .n = 0 },

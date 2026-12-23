@@ -1,0 +1,149 @@
+diff --git a/zig/src/families/nemochonk/cuda/backend.zig b/zig/src/families/nemochonk/cuda/backend.zig
+index a75be28e..38ec6160 100644
+--- a/zig/src/families/nemochonk/cuda/backend.zig
++++ b/zig/src/families/nemochonk/cuda/backend.zig
+@@ -14,7 +14,7 @@ const backend_taps = @import("backend_taps.zig");
+ const Kernels = @import("kernels.zig").Kernels;
+ const kernels = @import("kernels.zig");
+ 
+-const gpu_rows: usize = 2048;
++const default_rows: usize = 2048;
+ const helpers = @import("backend_helpers.zig");
+ pub const window = helpers.window;
+ pub const Slot = helpers.Slot;
+@@ -56,7 +56,7 @@ pub const CudaBackend = struct {
+         }
+     }
+ 
+-    pub fn init(a: std.mem.Allocator, d: *const cuda.Driver, ctx: cuda.Context, stream: cuda.Stream, model: *weights.Model, k: *const Kernels, streams: u32, capacity: u32, use_mtp: bool, use_graphs: bool, adaptive_topk: bool, kv_fp8: bool) !*CudaBackend {
++    pub fn init(a: std.mem.Allocator, d: *const cuda.Driver, ctx: cuda.Context, stream: cuda.Stream, model: *weights.Model, k: *const Kernels, streams: u32, capacity: u32, use_mtp: bool, use_graphs: bool, adaptive_topk: bool, kv_fp8: bool, large_prefill: bool) !*CudaBackend {
+         if (streams == 0 or streams > 8 or capacity == 0) return error.InvalidNemochonkCapacity;
+         const m = try a.create(CudaBackend);
+         errdefer a.destroy(m);
+@@ -65,7 +65,7 @@ pub const CudaBackend = struct {
+ 
+         var state = try State.init(a, d, c, .{ .slots = streams, .log_rows = window, .max_ctx = capacity, .kv_fp8 = kv_fp8 }, mtp_on);
+         errdefer state.deinit();
+-        var scratch = try round.Scratch.init(d, &c, gpu_rows, capacity);
++        var scratch = try round.Scratch.init(d, &c, if (large_prefill) 8192 else default_rows, capacity);
+         errdefer scratch.deinit();
+         const slots = try a.alloc(Slot, streams);
+         errdefer a.free(slots);
+@@ -120,7 +120,7 @@ pub const CudaBackend = struct {
+         return if (m.taps) |*ts| ts.encodeCtx(m.k.df2.tap) else null;
+     }
+     pub fn facts(m: *const CudaBackend) lanes.Model {
+-        return helpers.modelFacts(@intCast(m.slots.len), m.scratch.logits_rows_max, gpu_rows, m.use_mtp);
++        return helpers.modelFacts(@intCast(m.slots.len), m.scratch.logits_rows_max, m.scratch.rows_max, m.use_mtp);
+     }
+ 
+     pub fn backend(m: *CudaBackend) be.Backend {
+@@ -158,7 +158,7 @@ pub const CudaBackend = struct {
+             ts.deinit();
+             m.taps = null;
+         }
+-        m.taps = try backend_taps.TapStore.init(m.d, m.model.c.num_blocks, m.model.c.hidden, gpu_rows, m.slots.len, taps);
++        m.taps = try backend_taps.TapStore.init(m.d, m.model.c.num_blocks, m.model.c.hidden, m.scratch.rows_max, m.slots.len, taps);
+     }
+ 
+     fn featuresFn(ptr: *anyopaque, s: *lanes.Stream, taps: []const u32, start: u64, count: u32) !be.Features {
+@@ -273,7 +273,7 @@ pub const CudaBackend = struct {
+             return error.Cancelled;
+         }
+         if (pos == s.prompt_len) return true;
+-        var end = @min(s.prompt_len, pos + @min(gpu_rows, if (max_rows == 0) gpu_rows else max_rows));
++        var end = @min(s.prompt_len, pos + @min(m.scratch.rows_max, if (max_rows == 0) m.scratch.rows_max else max_rows));
+         for (s.chunks) |cut| if (cut > pos) {
+             end = @min(end, cut);
+             break;
+@@ -407,7 +407,7 @@ pub const CudaBackend = struct {
+         try m.ensureCtx();
+         if (windows.len != out.len or windows.len > m.slots.len) return error.NemochonkWindow;
+         var segments: [8]round.Segment = undefined;
+-        var ids: [gpu_rows]u32 = undefined;
++        var ids: [default_rows]u32 = undefined;
+         var total: usize = 0;
+         var any_needs_logits = false;
+         const vocab = m.model.c.vocab;
+@@ -416,7 +416,7 @@ pub const CudaBackend = struct {
+         const is_tree = (windows.len == 1 and windows[0].parents != null);
+         for (windows, out, 0..) |w, o, i| {
+             const n = w.rows();
+-            if (n > window or total + n > gpu_rows or total + n > m.scratch.logits_rows_max or (w.parents != null and !is_tree) or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n)
++            if (n > window or total + n > m.scratch.rows_max or total + n > m.scratch.logits_rows_max or (w.parents != null and !is_tree) or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n)
+                 return error.NemochonkWindow;
+             const slot = try m.find(w.stream);
+             if (w.held > m.slots[slot].held_count) return error.NemochonkWindow;
+diff --git a/zig/src/families/nemochonk/cuda/round.zig b/zig/src/families/nemochonk/cuda/round.zig
+index 25e2c635..02e8d00f 100644
+--- a/zig/src/families/nemochonk/cuda/round.zig
++++ b/zig/src/families/nemochonk/cuda/round.zig
+@@ -87,8 +87,8 @@ pub const Scratch = struct {
+     graph_sparse_len: u32 = 0,
+     total_bytes: u64 = 0,
+ 
+-    // WDDM-safe slabs (<= 384 MiB each) owning all device scratch buffers.
+-    slabs: [8]DeviceBuffer = undefined,
++    // Large prefill can require more than eight slabs. Individual buffers are never split.
++    slabs: [16]DeviceBuffer = undefined,
+     n_slabs: usize = 0,
+     ids: DeviceBuffer,
+     gseg: DeviceBuffer,
+@@ -253,13 +253,14 @@ pub const Scratch = struct {
+         };
+         @setEvalBranchQuota(20000);
+         const max_slab: usize = 384 * 1024 * 1024;
+-        var slab_sizes: [8]usize = @splat(0);
++        var slab_sizes: [s.slabs.len]usize = @splat(0);
+         var buf_slab: [dev_specs.len]usize = undefined;
+         var buf_off: [dev_specs.len]usize = undefined;
+         var n_slabs: usize = 1;
+         inline for (dev_specs, 0..) |b, bi| {
+             const aligned = (@max(b[1], 16) + 255) & ~@as(usize, 255);
+             if (slab_sizes[n_slabs - 1] > 0 and slab_sizes[n_slabs - 1] + aligned > max_slab) {
++                if (n_slabs == slab_sizes.len) return error.TooManyScratchSlabs;
+                 n_slabs += 1;
+             }
+             buf_slab[bi] = n_slabs - 1;
+diff --git a/zig/src/families/nemochonk/cuda/serve_engine.zig b/zig/src/families/nemochonk/cuda/serve_engine.zig
+index c6dc4b3e..00a91928 100644
+--- a/zig/src/families/nemochonk/cuda/serve_engine.zig
++++ b/zig/src/families/nemochonk/cuda/serve_engine.zig
+@@ -213,6 +213,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+         use_graphs,
+         adaptive_topk,
+         kv_fp8,
++        !use_dflash2 and (env.read(bool, "TF_NEMOCHONK_LARGE_PREFILL", false) catch false),
+     );
+     const m = h.be_impl.?;
+     if (drafter_dir) |ddir| {
+@@ -290,7 +291,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+         .name = "mistral_large5",
+         .lanes = streams,
+         .context_window = @intCast(capacity),
+-        .prefill_step = 2048,
++        .prefill_step = m.scratch.rows_max,
+         .structures = true,
+         .thinking_budget = true,
+         .reasoning = true,
+diff --git a/zig/src/platform/environment_nemochonk.zig b/zig/src/platform/environment_nemochonk.zig
+index 30e10648..46dc9063 100644
+--- a/zig/src/platform/environment_nemochonk.zig
++++ b/zig/src/platform/environment_nemochonk.zig
+@@ -1,6 +1,7 @@
+ const Rule = @import("environment.zig").Rule;
+ 
+ pub const rules = [_]Rule{
++    .{ .name = "TF_NEMOCHONK_LARGE_PREFILL", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0, 8192 prefill rows without DFlash2)" },
+     .{ .name = "TF_NEMOCHONK_BATCH_ONE", .scope = .cuda, .kind = .flag, .forms = "limit MTP to one draft per shared stream (default 0)" },
+     .{ .name = "TF_NEMOCHONK_MTP_DEPTH", .scope = .cuda, .kind = .u32, .min = 1, .max = 6, .forms = "maximum MTP depth from 1 to 6 (default 3)" },
+     .{ .name = "TF_NEMOCHONK_MTP_FIXED", .scope = .cuda, .kind = .flag, .forms = "force solo depth and disable copies for calibration (default 0)" },
+@@ -20,6 +21,8 @@ pub const rules = [_]Rule{
+ 
+ pub fn cases(comptime Case: type) []const Case {
+     return &.{
++        .{ .name = "TF_NEMOCHONK_LARGE_PREFILL", .raw = "0", .n = 0 },
++        .{ .name = "TF_NEMOCHONK_LARGE_PREFILL", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_BATCH_ONE", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_MTP_DEPTH", .raw = "6", .n = 6 },
+         .{ .name = "TF_NEMOCHONK_MTP_FIXED", .raw = "1", .n = 1 },

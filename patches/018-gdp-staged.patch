@@ -1,0 +1,227 @@
+diff --git a/zig/kernels/cuda/nemochonk/nc_gdp_dec.cu b/zig/kernels/cuda/nemochonk/nc_gdp_dec.cu
+--- a/zig/kernels/cuda/nemochonk/nc_gdp_dec.cu
++++ b/zig/kernels/cuda/nemochonk/nc_gdp_dec.cu
+@@ -238,6 +238,197 @@
+   }
+ }
+ 
++__device__ __forceinline__ void nc_gdp_linear(
++    const __nv_bfloat16* __restrict__ qkvg,
++    __nv_bfloat16* __restrict__ y,
++    const GdpSeg* __restrict__ segs,
++    GdpState base,
++    GdpWeights w,
++    GdpArgs a) {
++  constexpr unsigned R = 5;
++  __shared__ __align__(8) __nv_bfloat16 qkv[R][HEAD_CH];
++  __shared__ float values[R][DV], gb[R][4], gates[R][DV];
++  __shared__ float4 normalized[R][4][32];
++
++  const uint32_t h = blockIdx.x;
++  const GdpSeg seg = segs[blockIdx.y];
++  const uint32_t t = threadIdx.x;
++  const uint32_t sg = t >> 5;
++  const uint32_t lane = t & 31u;
++  const uint64_t slot = seg.slot;
++  const uint64_t lr = a.log_rows;
++  const bool commit = (seg.flags & SEG_COMMIT) != 0u;
++
++  float* S_head = base.S + (slot * H_NUM + h) * (DV * DK);
++  __nv_bfloat16* conv_head = base.conv + (slot * H_NUM + h) * (3u * HEAD_CH);
++  float* lg_slot = base.log_g + slot * lr * H_NUM;
++  float* lk_slot = base.log_k + slot * lr * H_NUM * NH * DK;
++  float* lu_slot = base.log_u + slot * lr * H_NUM * NH * DV;
++  __nv_bfloat16* lx_slot = base.log_x + slot * lr * H_NUM * HEAD_CH;
++
++  float4 st[4];
++#pragma unroll
++  for (uint32_t j = 0; j < 4u; ++j) {
++    st[j] = *reinterpret_cast<const float4*>(S_head + (sg * 4u + j) * DK + 4u * lane);
++  }
++
++  if (seg.kept > 0u) {
++    for (uint32_t k = 0; k < seg.kept; ++k) {
++      const uint32_t ri = static_cast<uint32_t>((seg.keep_path >> (k * 4u)) & 0xFu);
++      const float ge = lg_slot[ri * H_NUM + h];
++#pragma unroll
++      for (uint32_t j = 0; j < 4u; ++j) {
++        st[j].x *= ge; st[j].y *= ge; st[j].z *= ge; st[j].w *= ge;
++      }
++#pragma unroll
++      for (uint32_t m = 0; m < NH; ++m) {
++        const float4 km = *reinterpret_cast<const float4*>(lk_slot + ((ri * H_NUM + h) * NH + m) * DK + 4u * lane);
++        const float* up = lu_slot + ((ri * H_NUM + h) * NH + m) * DV + sg * 4u;
++#pragma unroll
++        for (uint32_t j = 0; j < 4u; ++j) {
++          const float u = up[j];
++          st[j].x = fmaf(u, km.x, st[j].x);
++          st[j].y = fmaf(u, km.y, st[j].y);
++          st[j].z = fmaf(u, km.z, st[j].z);
++          st[j].w = fmaf(u, km.w, st[j].w);
++        }
++      }
++    }
++    if (!commit) {
++#pragma unroll
++      for (uint32_t j = 0; j < 4u; ++j) {
++        *reinterpret_cast<float4*>(S_head + (sg * 4u + j) * DK + 4u * lane) = st[j];
++      }
++    }
++  }
++
++  for (uint32_t lc = t; lc < HEAD_CH; lc += 512u) {
++    uint32_t ch_qkv;
++    const __nv_bfloat16* cwp;
++    if (lc < DK) {
++      ch_qkv = Q_OFF + h * DK + lc;
++      cwp = w.conv_q + (h * DK + lc) * TAPS;
++    } else if (lc < DK + NH * DK) {
++      const uint32_t ko = lc - DK;
++      ch_qkv = K_OFF + h * (NH * DK) + ko;
++      cwp = w.conv_k + (h * (NH * DK) + ko) * TAPS;
++    } else {
++      const uint32_t vo = lc - (DK + NH * DK);
++      ch_qkv = V_OFF + h * (NH * DV) + vo;
++      cwp = w.conv_v + (h * (NH * DV) + vo) * TAPS;
++    }
++    const float c0 = __bfloat162float(cwp[0]), c1 = __bfloat162float(cwp[1]);
++    const float c2 = __bfloat162float(cwp[2]), c3 = __bfloat162float(cwp[3]);
++    float w0 = __bfloat162float(conv_head[0u * HEAD_CH + lc]);
++    float w1 = __bfloat162float(conv_head[1u * HEAD_CH + lc]);
++    float w2 = __bfloat162float(conv_head[2u * HEAD_CH + lc]);
++    for (uint32_t k = 0; k < seg.kept; ++k) {
++      const uint32_t ri = (seg.keep_path >> (k * 4u)) & 15u;
++      w0 = w1; w1 = w2; w2 = __bfloat162float(lx_slot[(ri * H_NUM + h) * HEAD_CH + lc]);
++    }
++    if (!commit && seg.kept) {
++      conv_head[lc] = __float2bfloat16(w0);
++      conv_head[HEAD_CH + lc] = __float2bfloat16(w1);
++      conv_head[2 * HEAD_CH + lc] = __float2bfloat16(w2);
++    }
++    for (uint32_t r = 0; r < seg.rows; ++r) {
++      const float x = __bfloat162float(qkvg[static_cast<uint64_t>(seg.first + r) * QKVG_STRIDE + ch_qkv]);
++      const float acc = fmaf(x, c3, fmaf(w2, c2, fmaf(w1, c1, w0 * c0)));
++      if (!commit) lx_slot[(r * H_NUM + h) * HEAD_CH + lc] = __float2bfloat16(x);
++      qkv[r][lc] = __float2bfloat16(nc_silu(acc));
++      w0 = w1; w1 = w2; w2 = x;
++    }
++    if (commit) {
++      conv_head[lc] = __float2bfloat16(w0);
++      conv_head[HEAD_CH + lc] = __float2bfloat16(w1);
++      conv_head[2 * HEAD_CH + lc] = __float2bfloat16(w2);
++    }
++  }
++
++  if (t < seg.rows * DV) {
++    const unsigned r = t / DV;
++    gates[r][t % DV] = nc_silu(__bfloat162float(qkvg[static_cast<uint64_t>(seg.first + r) * QKVG_STRIDE + G_OFF + h * DV + t % DV]));
++  }
++  if (t < seg.rows) {
++    const auto* src = qkvg + static_cast<uint64_t>(seg.first + t) * QKVG_STRIDE;
++    const float neg_A = -expf(__bfloat162float(w.A_log[h]));
++    gb[t][0] = expf(neg_A * nc_softplus(__bfloat162float(src[D_OFF + h]) + __bfloat162float(w.dt_bias[h])));
++    for (unsigned m = 0; m < NH; ++m)
++      gb[t][1 + m] = nc_sigmoid(__bfloat162float(src[B_OFF + h * NH + m]));
++  }
++  __syncthreads();
++
++  // Finish reading retained logs before replacing them. Normalize once per head and row.
++  if (!commit && t < seg.rows) lg_slot[t * H_NUM + h] = gb[t][0];
++  for (unsigned i = sg; i < seg.rows * 4; i += 16) {
++    const unsigned r = i / 4, p = i % 4;
++    float4 v = nc_bf16x4(*reinterpret_cast<const uint2*>(qkv[r] + p * DK + lane * 4));
++    float scale = rsqrtf(nc_warp_sum(nc_dot4(v, v)) + 1e-6f);
++    if (!p) scale *= Q_SCALE;
++    v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
++    normalized[r][p][lane] = v;
++    if (!commit && p)
++      *reinterpret_cast<float4*>(lk_slot + ((r * H_NUM + h) * NH + p - 1) * DK + lane * 4) = v;
++  }
++  __syncthreads();
++
++  // Recurrent updates stay ordered. Each warp owns four value channels.
++  for (unsigned r = 0; r < seg.rows; ++r) {
++    const auto* t_qkv = qkv[r];
++    const auto* t_gb = gb[r];
++    const float ge = t_gb[0];
++#pragma unroll
++    for (uint32_t j = 0; j < 4u; ++j) {
++      st[j].x *= ge; st[j].y *= ge; st[j].z *= ge; st[j].w *= ge;
++    }
++
++#pragma unroll
++    for (uint32_t m = 0; m < NH; ++m) {
++      const float bm = t_gb[1u + m];
++      const float4 km = normalized[r][1 + m][lane];
++      const uint2 vp2 = *reinterpret_cast<const uint2*>(t_qkv + DK + NH * DK + m * DV + sg * 4u);
++      const float4 vv = nc_bf16x4(vp2);
++      const float v_arr[4] = {vv.x, vv.y, vv.z, vv.w};
++      float* up = lu_slot + ((r * H_NUM + h) * NH + m) * DV + sg * 4u;
++#pragma unroll
++      for (uint32_t j = 0; j < 4u; ++j) {
++        const float kv_mem = nc_warp_sum(nc_dot4(st[j], km));
++        const float delta = (v_arr[j] - kv_mem) * bm;
++        st[j].x = fmaf(delta, km.x, st[j].x);
++        st[j].y = fmaf(delta, km.y, st[j].y);
++        st[j].z = fmaf(delta, km.z, st[j].z);
++        st[j].w = fmaf(delta, km.w, st[j].w);
++        if (!commit && lane == 0u) up[j] = delta;
++      }
++    }
++
++    const float4 qn = normalized[r][0][lane];
++#pragma unroll
++    for (uint32_t j = 0; j < 4u; ++j) {
++      const float oj = nc_bf16_round(nc_warp_sum(nc_dot4(st[j], qn)));
++      if (lane == 0u) values[r][sg * 4u + j] = oj * gates[r][sg * 4u + j];
++    }
++  }
++  __syncthreads();
++  if (sg < seg.rows) {
++    const uint32_t row = seg.first + sg;
++    const auto* t_u = values[sg];
++    const float u0 = t_u[lane];
++    const float u1 = t_u[32u + lane];
++    const float tot = nc_warp_sum(fmaf(u0, u0, u1 * u1));
++    const float rstd = rsqrtf(tot / static_cast<float>(DV) + a.eps);
++    __nv_bfloat16* yr = y + static_cast<uint64_t>(row) * (H_NUM * DV) + h * DV;
++    yr[lane] = __float2bfloat16(u0 * rstd * __bfloat162float(w.o_norm[h * DV + lane]));
++    yr[32u + lane] = __float2bfloat16(u1 * rstd * __bfloat162float(w.o_norm[h * DV + 32u + lane]));
++  }
++  if (commit) {
++#pragma unroll
++    for (uint32_t j = 0; j < 4u; ++j) {
++      *reinterpret_cast<float4*>(S_head + (sg * 4u + j) * DK + 4u * lane) = st[j];
++    }
++  }
++}
++
+ extern "C" __global__ void __launch_bounds__(512) nc_gdp_dec(
+     const __nv_bfloat16* __restrict__ qkvg,
+     __nv_bfloat16* __restrict__ y,
+@@ -245,7 +436,11 @@
+     GdpState base,
+     GdpWeights w,
+     GdpArgs a) {
+-  nc_gdp_dec_impl(qkvg, y, segs, base, w, a);
++  const GdpSeg seg = segs[blockIdx.y];
++  if (seg.rows <= 5 && !(seg.flags & SEG_TREE))
++    nc_gdp_linear(qkvg, y, segs, base, w, a);
++  else
++    nc_gdp_dec_impl(qkvg, y, segs, base, w, a);
+ }
+ 
+ // Keep two blocks resident, using shared memory for spills on CUDA 13.
+@@ -257,7 +452,11 @@
+     GdpWeights w,
+     GdpArgs a) {
+   asm volatile (".pragma \"enable_smem_spilling\";");
+-  nc_gdp_dec_impl(qkvg, y, segs, base, w, a);
++  const GdpSeg seg = segs[blockIdx.y];
++  if (seg.rows <= 5 && !(seg.flags & SEG_TREE))
++    nc_gdp_linear(qkvg, y, segs, base, w, a);
++  else
++    nc_gdp_dec_impl(qkvg, y, segs, base, w, a);
+ }
+ 
+ // 2. 96-BLOCK (48-SM SATURATED) COMMITTED DECODE (nseg == 1, commit, kept == 0, rows <= 4)! Stage A

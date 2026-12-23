@@ -1,0 +1,13 @@
+diff --git a/zig/src/families/nemochonk/cuda/round.zig b/zig/src/families/nemochonk/cuda/round.zig
+index 9e9e811d..25e2c635 100644
+--- a/zig/src/families/nemochonk/cuda/round.zig
++++ b/zig/src/families/nemochonk/cuda/round.zig
+@@ -169,7 +169,7 @@ pub const Scratch = struct {
+         const H: usize = c.hidden;
+         const P: usize = R * c.topk;
+         const logits_rows: u32 = @min(rows_max, 16);
+-        const max_ix_raw: u32 = @max(@as(u32, 1), @as(u32, @intCast((32 * 1024 * 1024) / (@as(u64, max_ctx) * 4))));
++        const max_ix_raw: u32 = @max(@as(u32, 1), @as(u32, @intCast((256 * 1024 * 1024) / (@as(u64, max_ctx) * 4))));
+         const ix_rows: u32 = @min(rows_max, if (max_ix_raw >= 64) (max_ix_raw & ~@as(u32, 63)) else max_ix_raw);
+         const partial_rows: usize = @min(R, 32);
+         const tree_min_bytes: usize = 14 * 1024 * 1024;

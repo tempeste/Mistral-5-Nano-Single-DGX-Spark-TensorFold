@@ -1,0 +1,172 @@
+diff --git a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+index 4ccd160..20be68e 100644
+--- a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
++++ b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+@@ -213,8 +213,8 @@ __device__ __forceinline__ uint32_t nc_swiz256(uint32_t row, uint32_t c8) {
+   return (row << 5) | (c8 ^ (row & 7u));
+ }
+ 
+-// 3. 256-th (8-warp) Cooperative-Decode LBF11 Direct MMA (BM=16, BN=16, BK=256, 16 KiB SMEM, 48 regs, 100% occupancy!).
+-template <typename OutT, bool GATE_DOWN>
++// Eight warps per block, 16 input rows and 8 or 16 output channels.
++template <typename OutT, bool GATE_DOWN, uint32_t BN = 16, bool PREFETCH = false>
+ __device__ __forceinline__ void nc_lbf11_mma_impl(
+     const __nv_bfloat16* __restrict__ X,
+     const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+@@ -224,13 +224,14 @@ __device__ __forceinline__ void nc_lbf11_mma_impl(
+     uint32_t K, uint32_t N, uint32_t N_gate, uint32_t N_down,
+     uint32_t rows, uint32_t x_stride, uint32_t y_stride, float clamp_scale, uint32_t e_base) {
+   __shared__ uint4 sm_x[16u * 32u]; // 8 KiB XOR-swizzled
+-  __shared__ uint4 sm_w[16u * 32u]; // 8 KiB XOR-swizzled (16 KiB total -> 6 CTAs/SM = 48 warps/SM!)
++  __shared__ uint4 sm_w[BN * 32u];
++  static_assert(BN == 8 || BN == 16);
+ 
+-  const uint32_t n0 = blockIdx.x * 16u;
++  const uint32_t n0 = blockIdx.x * BN;
+   const uint32_t row0 = blockIdx.y * 16u;
+   if (n0 >= N || row0 >= rows) return;
+   const uint32_t rows_rem = (rows - row0 < 16u) ? (rows - row0) : 16u;
+-  const uint32_t cols_rem = (N - n0 < 16u) ? (N - n0) : 16u;
++  const uint32_t cols_rem = (N - n0 < BN) ? (N - n0) : BN;
+ 
+   const uint32_t tid = threadIdx.x;
+   const uint32_t sg = tid >> 5;
+@@ -246,6 +247,19 @@ __device__ __forceinline__ void nc_lbf11_mma_impl(
+ 
+   for (uint32_t g = 0u; g < G; ++g) {
+     const uint32_t k0 = g << 8;
++    if constexpr (PREFETCH) {
++      if (g + 1u < G) {
++#pragma unroll
++        for (uint32_t p = 0; p < BN / 8u; ++p) {
++          const uint32_t ng = n0 + sg * (BN / 8u) + p;
++          if (ng < N) {
++            const uint64_t next = static_cast<uint64_t>(ng) * G + g + 1u;
++            if ((lane & 15u) == 0u) asm volatile("prefetch.global.L1 [%0];" :: "l"(sm + next * 256u + lane * 8u));
++            if (!lane) asm volatile("prefetch.global.L1 [%0];" :: "l"(bp + next * 24u));
++          }
++        }
++      }
++    }
+ #pragma unroll
+     for (uint32_t it = 0u; it < 2u; ++it) {
+       const uint32_t idx = tid + it * 256u;
+@@ -257,10 +271,10 @@ __device__ __forceinline__ void nc_lbf11_mma_impl(
+     }
+     nc_cp_async_commit();
+ 
+-    // All 8 warps cooperatively decode 2 weight rows each in parallel into XOR-swizzled sm_w.
+-#pragma unroll 1
+-    for (uint32_t p = 0u; p < 2u; ++p) {
+-      const uint32_t rloc = sg * 2u + p;
++    // One or two output channels per warp, with the same ordered MMA chain.
++#pragma unroll
++    for (uint32_t p = 0u; p < BN / 8u; ++p) {
++      const uint32_t rloc = sg * (BN / 8u) + p;
+       const uint32_t ng = n0 + rloc;
+       sm_w[nc_swiz256(rloc, lane)] = (ng < N)
+           ? nc_lbf11_dec8_bf8(sm, bp, esc_off, esc, static_cast<uint64_t>(ng) * G + g, lane, lane_mask, e_base)
+@@ -269,7 +283,7 @@ __device__ __forceinline__ void nc_lbf11_mma_impl(
+     nc_cp_async_wait<0>();
+     __syncthreads();
+ 
+-    if (sg < 2u) {
++    if (sg < BN / 8u) {
+ #pragma unroll 4
+       for (uint32_t k8 = 0u; k8 < 32u; k8 += 2u) {
+         uint32_t a0, a1, a2, a3, b0, b1;
+@@ -281,7 +295,7 @@ __device__ __forceinline__ void nc_lbf11_mma_impl(
+     if (g + 1u < G) __syncthreads();
+   }
+ 
+-  if (sg < 2u) {
++  if (sg < BN / 8u) {
+     const uint32_t ra = gq, rb = gq + 8u;
+     const uint32_t c0 = sg * 8u + 2u * tl;
+     auto store_elem = [&](uint32_t rl, uint32_t cl, float v) {
+@@ -324,7 +338,21 @@ extern "C" __global__ void __launch_bounds__(256) nc_lbf11_mma_gate_down(
+     const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc,
+     float* __restrict__ Y_gate, __nv_bfloat16* __restrict__ Y_down,
+     GateDownArgs a, uint32_t e_base) {
+-  nc_lbf11_mma_impl<float, true>(X, sm, bp, eo, esc, Y_gate, Y_down, a.K, a.N_gate + a.N_down, a.N_gate, a.N_down, a.rows, a.K, a.N_gate, 0.0f, e_base);
++  nc_lbf11_mma_impl<float, true, 8>(X, sm, bp, eo, esc, Y_gate, Y_down, a.K, a.N_gate + a.N_down, a.N_gate, a.N_down, a.rows, a.K, a.N_gate, 0.0f, e_base);
++}
++
++extern "C" __global__ void __launch_bounds__(256) nc_lbf11_mma_n8(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, __nv_bfloat16* __restrict__ Y,
++    DenseArgs a, uint32_t e_base) {
++  nc_lbf11_mma_impl<__nv_bfloat16, false, 8>(X, sm, bp, eo, esc, Y, nullptr, a.K, a.N, 0u, 0u, a.rows, a.x_stride, a.y_stride, a.clamp_scale, e_base);
++}
++
++extern "C" __global__ void __launch_bounds__(256) nc_lbf11_mma_ahead(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, __nv_bfloat16* __restrict__ Y,
++    DenseArgs a, uint32_t e_base) {
++  nc_lbf11_mma_impl<__nv_bfloat16, false, 16, true>(X, sm, bp, eo, esc, Y, nullptr, a.K, a.N, 0u, 0u, a.rows, a.x_stride, a.y_stride, a.clamp_scale, e_base);
+ }
+ 
+ // 4. 256-th (8-warp) Cooperative-Decode FUSED MULTI-ROW LBF11 MMA LM-HEAD + ARGMAX (r=1..16, 24 KiB SMEM, 0 spills!).
+diff --git a/zig/src/families/nemochonk/cuda/kernel_types.zig b/zig/src/families/nemochonk/cuda/kernel_types.zig
+index 8411aec..65daa91 100644
+--- a/zig/src/families/nemochonk/cuda/kernel_types.zig
++++ b/zig/src/families/nemochonk/cuda/kernel_types.zig
+@@ -21,6 +21,8 @@ pub const Lbf11GemvSet = struct {
+     sk3: [6]cuda.Function,
+     sk4: [6]cuda.Function,
+     sk4_gd: [6]cuda.Function,
++    mma_n8: cuda.Function,
++    mma_ahead: cuda.Function,
+     mma_bf16: cuda.Function,
+     mma_f32: cuda.Function,
+     mma_gd: cuda.Function,
+diff --git a/zig/src/families/nemochonk/cuda/kernels.zig b/zig/src/families/nemochonk/cuda/kernels.zig
+index df885d0..e853918 100644
+--- a/zig/src/families/nemochonk/cuda/kernels.zig
++++ b/zig/src/families/nemochonk/cuda/kernels.zig
+@@ -278,6 +278,8 @@ pub const Kernels = struct {
+                     try m_sk.function("nc_lbf11_sk4_gd_r3"), try m_sk.function("nc_lbf11_sk4_gd_r4"),
+                     try m_sk.function("nc_lbf11_sk4_gd_r5"), try m_sk.function("nc_lbf11_sk4_gd_r8"),
+                 },
++                .mma_n8 = try m_sk.function("nc_lbf11_mma_n8"),
++                .mma_ahead = try m_sk.function("nc_lbf11_mma_ahead"),
+                 .mma_bf16 = try m_sk.function("nc_lbf11_mma_bf16"),
+                 .mma_f32 = try m_sk.function("nc_lbf11_mma_f32"),
+                 .mma_gd = try m_sk.function("nc_lbf11_mma_gate_down"),
+diff --git a/zig/src/families/nemochonk/cuda/kernels_dense.zig b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+index ebde99d..400b7ef 100644
+--- a/zig/src/families/nemochonk/cuda/kernels_dense.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+@@ -130,7 +130,13 @@ pub const Ops = struct {
+     }
+ 
+     pub fn lbf11Mma(k: anytype, s: Stream, x: Ref, p: Lbf11Weight, y: Ref, out_f32: bool, da: DenseArgs) !void {
+-        const f = if (out_f32) k.lbf11.mma_f32 else k.lbf11.mma_bf16;
++        // More independent blocks for shared W1 and the DSA input projection.
++        const verify = !out_f32 and da.rows >= 8 and da.rows <= 16;
++        const narrow = verify and da.K == 3072 and (da.N == 4096 or da.N == 4736);
++        const ahead = verify and ((da.N == 3072 and (da.K == 4096 or da.K == 12288)) or
++            (da.N == 12288 and da.K == 3072));
++        const tile: u32 = if (narrow) 8 else 16;
++        const f = if (out_f32) k.lbf11.mma_f32 else if (narrow) k.lbf11.mma_n8 else if (ahead) k.lbf11.mma_ahead else k.lbf11.mma_bf16;
+         var args = Args{};
+         args.add(x.ptr);
+         args.add(p.sm.ptr);
+@@ -141,7 +147,7 @@ pub const Ops = struct {
+         args.add(da);
+         args.add(p.e_base);
+         try launch(f, .{
+-            .grid = .{ .x = (da.N + 15) / 16, .y = (da.rows + 15) / 16 },
++            .grid = .{ .x = (da.N + tile - 1) / tile, .y = (da.rows + 15) / 16 },
+             .block = .{ .x = 256 },
+         }, s, &args);
+     }
+@@ -292,7 +298,7 @@ pub const Ops = struct {
+                     args.add(ga);
+                     args.add(p.e_base);
+                     try launch(k.lbf11.mma_gd, .{
+-                        .grid = .{ .x = (total_N + 15) / 16, .y = (ga.rows + 15) / 16 },
++                        .grid = .{ .x = (total_N + 7) / 8, .y = (ga.rows + 15) / 16 },
+                         .block = .{ .x = 256 },
+                     }, s, &args);
+                     return;

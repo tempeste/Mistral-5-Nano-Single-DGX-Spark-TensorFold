@@ -1,0 +1,103 @@
+diff --git a/zig/src/families/nemochonk/cuda/backend.zig b/zig/src/families/nemochonk/cuda/backend.zig
+index 59c9fc46..2214f802 100644
+--- a/zig/src/families/nemochonk/cuda/backend.zig
++++ b/zig/src/families/nemochonk/cuda/backend.zig
+@@ -443,16 +443,7 @@ pub const CudaBackend = struct {
+         } else {
+             try m.scratch.load(&m.state, segments[0..windows.len], ids[0..total], m.stream);
+         }
+-        if (windows.len == 1) {
+-            try m.graphs.runVerifySingle(m.model, m.k, &m.state, &m.scratch, m.stream, @intCast(total), !any_needs_logits, m.tapCtx());
+-        } else {
+-            try forward.encodeTarget(m.model, m.k, &m.state, &m.scratch, m.stream, .{
+-                .logits_rows = @intCast(total),
+-                .argmax_only = !any_needs_logits,
+-                .adaptive_topk = m.adaptive_topk,
+-                .taps = m.tapCtx(),
+-            });
+-        }
++        try m.graphs.runVerifySingle(m.model, m.k, &m.state, &m.scratch, m.stream, @intCast(total), !any_needs_logits, m.tapCtx());
+ 
+         // Keep verify h_final rows ON DEVICE (zero H2D/D2H roundtrip!) for MTP sync in `draft()`!
+         const H: usize = m.model.c.hidden;
+diff --git a/zig/src/families/nemochonk/cuda/forward_graphs.zig b/zig/src/families/nemochonk/cuda/forward_graphs.zig
+index 72a99ecd..878cfbad 100644
+--- a/zig/src/families/nemochonk/cuda/forward_graphs.zig
++++ b/zig/src/families/nemochonk/cuda/forward_graphs.zig
+@@ -20,6 +20,8 @@ pub const GraphKey = struct {
+     p1: u8 = 0,
+     p2: u8 = 0,
+     long_ctx: bool = false,
++    sparse_len: u32 = 0,
++    segments: u8 = 1,
+ };
+ 
+ pub const GraphCache = struct {
+@@ -69,6 +71,13 @@ pub const GraphCache = struct {
+         return true;
+     }
+ 
++    // Only the score launch grid depends on the current context length.
++    // Extra blocks exit on the device row's actual end before reading KV.
++    fn sparseLength(m: *const weights.Model, sc: *const Scratch) u32 {
++        const n = sc.max_pos + 1;
++        return if (n <= m.c.dsa_topk) 0 else std.mem.alignForward(u32, n, 4096);
++    }
++
+     pub fn runTargetDecode1(
+         gc: *GraphCache,
+         m: *const weights.Model,
+@@ -79,21 +88,22 @@ pub const GraphCache = struct {
+         argmax_only: bool,
+         taps: ?taps_mod.TapCtx,
+     ) !void {
+-        const long_ctx = (sc.max_pos + 1 > m.c.dsa_topk);
+-        if (!gc.enabled or long_ctx or sc.nseg != 1 or sc.rows != 1 or !sc.gdp_commit_nokept) {
++        const sparse_len = sparseLength(m, sc);
++        if (!gc.enabled or sc.nseg != 1 or sc.rows != 1 or !sc.gdp_commit_nokept) {
+             try encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .taps = taps, .adaptive_topk = gc.adaptive_topk });
+             return;
+         }
+         const p2: u8 = @intCast(@as(u32, @intFromBool(argmax_only)) | (@as(u32, @intFromBool(taps != null)) << 1));
+-        const key = GraphKey{ .kind = .decode_r1, .p1 = 1, .p2 = p2, .long_ctx = false };
++        const key = GraphKey{ .kind = .decode_r1, .p1 = 1, .p2 = p2, .sparse_len = sparse_len, .segments = @intCast(sc.nseg) };
+         if (gc.find(key)) |exec| {
+             try exec.launchOn(s);
+             return;
+         }
++        if (gc.len == max_entries) return encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .taps = taps, .adaptive_topk = gc.adaptive_topk });
+         const prev_gm = sc.graph_mode;
+         const prev_sl = sc.graph_sparse_len;
+         sc.graph_mode = true;
+-        sc.graph_sparse_len = 0;
++        sc.graph_sparse_len = sparse_len;
+         defer {
+             sc.graph_mode = prev_gm;
+             sc.graph_sparse_len = prev_sl;
+@@ -122,21 +132,22 @@ pub const GraphCache = struct {
+         argmax_only: bool,
+         taps: ?taps_mod.TapCtx,
+     ) !void {
+-        const long_ctx = (sc.max_pos + 1 > m.c.dsa_topk);
+-        if (!gc.enabled or long_ctx or sc.nseg != 1 or sc.rows > 16 or sc.gdp_commit_nokept) {
++        const sparse_len = sparseLength(m, sc);
++        if (!gc.enabled or sc.rows > 16 or sc.gdp_commit_nokept) {
+             try encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .taps = taps, .adaptive_topk = gc.adaptive_topk });
+             return;
+         }
+         const p2: u8 = @intCast((logits_rows & 0x1F) | (@as(u32, @intFromBool(argmax_only)) << 5) | (@as(u32, @intFromBool(taps != null)) << 6));
+-        const key = GraphKey{ .kind = .verify_single, .p1 = @intCast(sc.rows), .p2 = p2, .long_ctx = false };
++        const key = GraphKey{ .kind = .verify_single, .p1 = @intCast(sc.rows), .p2 = p2, .sparse_len = sparse_len, .segments = @intCast(sc.nseg) };
+         if (gc.find(key)) |exec| {
+             try exec.launchOn(s);
+             return;
+         }
++        if (gc.len == max_entries) return encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .taps = taps, .adaptive_topk = gc.adaptive_topk });
+         const prev_gm = sc.graph_mode;
+         const prev_sl = sc.graph_sparse_len;
+         sc.graph_mode = true;
+-        sc.graph_sparse_len = 0;
++        sc.graph_sparse_len = sparse_len;
+         defer {
+             sc.graph_mode = prev_gm;
+             sc.graph_sparse_len = prev_sl;

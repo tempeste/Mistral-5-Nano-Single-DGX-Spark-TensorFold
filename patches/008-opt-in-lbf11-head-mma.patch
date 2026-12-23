@@ -1,0 +1,43 @@
+--- a/zig/src/families/nemochonk/cuda/kernels.zig
++++ b/zig/src/families/nemochonk/cuda/kernels.zig
+@@ -87,2 +87,3 @@
+     lbf11_gather_lut_bf16: Function,
++    head_mma: bool = false,
+     lbf11: Lbf11GemvSet,
+--- a/zig/src/families/nemochonk/cuda/serve_engine.zig
++++ b/zig/src/families/nemochonk/cuda/serve_engine.zig
+@@ -192,2 +192,3 @@
+ 
++    h.k.?.head_mma = try env.read(bool, "TF_NEMOCHONK_HEAD_MMA", false);
+     var sh = try family.shards.Shards.open(gpa, io, o.dir);
+--- a/zig/src/platform/environment_nemochonk.zig
++++ b/zig/src/platform/environment_nemochonk.zig
+@@ -5,2 +5,3 @@
+     .{ .name = "TF_NEMOCHONK_PRIVATE_EXPERTS", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 1 when host RAM >= 128 GiB)" },
++    .{ .name = "TF_NEMOCHONK_HEAD_MMA", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_NEMOCHONK_GRAPHS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1)" },
+@@ -20,2 +21,4 @@
+         .{ .name = "TF_NEMOCHONK_PRIVATE_EXPERTS", .raw = "1", .n = 1 },
++        .{ .name = "TF_NEMOCHONK_HEAD_MMA", .raw = "0", .n = 0 },
++        .{ .name = "TF_NEMOCHONK_HEAD_MMA", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_GRAPHS", .raw = "0", .n = 0 },
+--- a/zig/src/families/nemochonk/cuda/kernels_dense.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+@@ -344,3 +344,6 @@
+         const total_parts: u32 = if (w_hi != null) (blks_per * 2) else blks_per;
+-        const fn_lmh = switch (da.rows) {
++        // MMA changes the reduction order. Keep the register path unless explicitly requested.
++        const mma = k.head_mma and da.rows >= 8;
++        const threads: u32 = if (mma) 256 else 128;
++        const fn_lmh = if (mma) k.lbf11.lmh_mma else switch (da.rows) {
+             1, 2 => k.lbf11.lmh_reg[0],
+@@ -367,3 +370,3 @@
+         a0.add(total_parts);
+-        try launch(fn_lmh, .{ .grid = .{ .x = blks_per }, .block = .{ .x = 128 } }, s, &a0);
++        try launch(fn_lmh, .{ .grid = .{ .x = blks_per }, .block = .{ .x = threads } }, s, &a0);
+ 
+@@ -386,3 +389,3 @@
+             a1.add(total_parts);
+-            try launch(fn_lmh, .{ .grid = .{ .x = blks_per }, .block = .{ .x = 128 } }, s, &a1);
++            try launch(fn_lmh, .{ .grid = .{ .x = blks_per }, .block = .{ .x = threads } }, s, &a1);
+         }

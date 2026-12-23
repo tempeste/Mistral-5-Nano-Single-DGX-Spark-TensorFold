@@ -1,0 +1,122 @@
+diff --git a/zig/kernels/cuda/nemochonk/nc_experts_dec.cu b/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
+index 8b012e4..33331c0 100644
+--- a/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
++++ b/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
+@@ -13,7 +13,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_xp_w1_r1(
+   __syncthreads();
+ 
+   const uint32_t k_idx = blockIdx.y;
+-  if (k_idx >= a.topk) return;
++  if (k_idx >= a.topk || topk_ids[k_idx] == NOWHERE) return;
+   const uint32_t sg = tid >> 5;
+   const uint32_t lane = tid & 31u;
+   const uint32_t n0 = (blockIdx.x * 4u + sg) * 8u + (lane >> 3) * 2u;
+@@ -65,7 +65,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_xp_w2_r1(
+     XpArgs a) {
+   __shared__ uint4 sm_x[512];
+   const uint32_t k_idx = blockIdx.y;
+-  if (k_idx >= a.topk) return;
++  if (k_idx >= a.topk || topk_ids[k_idx] == NOWHERE) return;
+   const uint32_t tid = threadIdx.x;
+   const uint4* xsrc = reinterpret_cast<const uint4*>(act + static_cast<uint64_t>(k_idx) * a.K);
+   const uint32_t x_u4 = a.K >> 3;
+@@ -130,7 +130,9 @@ extern "C" __global__ void __launch_bounds__(256) nc_xp_combine_norm_r1(
+ 
+   auto combine_d = [&](uint32_t d) -> float {
+     float s = 0.0f;
+-    for (uint32_t k = 0; k < a.topk; ++k) s = fmaf(sm_w[k], __bfloat162float(__ldg(xout + static_cast<uint64_t>(k) * a.N + d)), s);
++    for (uint32_t k = 0; k < a.topk; ++k) {
++      if (sm_w[k] != 0.0f) s = fmaf(sm_w[k], __bfloat162float(__ldg(xout + static_cast<uint64_t>(k) * a.N + d)), s);
++    }
+     return nc_bf16_round(s);
+   };
+ 
+diff --git a/zig/kernels/cuda/nemochonk/nc_experts_mma.cu b/zig/kernels/cuda/nemochonk/nc_experts_mma.cu
+index 6ee9962..db0c794 100644
+--- a/zig/kernels/cuda/nemochonk/nc_experts_mma.cu
++++ b/zig/kernels/cuda/nemochonk/nc_experts_mma.cu
+@@ -6,6 +6,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_xp_gather_x(
+   const uint32_t sg = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+   const uint32_t pos = blockIdx.x * 4u + sg;
+   if (pos >= a.rows * a.topk) return;
++  if (pairs[pos] == NOWHERE) return;
+   const uint32_t src_row = pairs[pos] / a.topk;
+   const uint32_t K8 = a.K >> 3;
+   const uint4* src = reinterpret_cast<const uint4*>(X + static_cast<uint64_t>(src_row) * a.K);
+@@ -24,6 +25,7 @@ extern "C" __global__ void __launch_bounds__(512) nc_route_plan_buckets(
+   if (t < 3u) bcnt[t] = 0u;
+   __syncthreads();
+   for (uint32_t p = t; p < a.pairs; p += 512u) {
++    pairs[p] = NOWHERE;  // The prefill gather spans the full grid, including the compacted tail.
+     const uint32_t e = ids[p];
+     if (e < a.experts) atomicAdd(&count[e], 1u);
+   }
+diff --git a/zig/kernels/cuda/nemochonk/nc_route.cu b/zig/kernels/cuda/nemochonk/nc_route.cu
+index e8bc9af..65a5eaa 100644
+--- a/zig/kernels/cuda/nemochonk/nc_route.cu
++++ b/zig/kernels/cuda/nemochonk/nc_route.cu
+@@ -376,7 +376,7 @@ extern "C" __global__ void __launch_bounds__(1024) nc_df2_tree_walk(
+   if (t == 0u) parents_out[15] = static_cast<int32_t>(emitted);
+ }
+ 
+-// Adaptive top-k after nc_router_topk: folded slots ride pick 0 at weight 0 (nc_route_adaptive.cuh).
++// Adaptive top-k after nc_router_topk: folded slots have no expert and zero weight (nc_route_adaptive.cuh).
+ #include "nc_route_adaptive.cuh"
+ extern "C" __global__ void __launch_bounds__(32) nc_router_topk_adaptive(
+     uint32_t* __restrict__ topk_ids,
+diff --git a/zig/kernels/cuda/nemochonk/nc_route_adaptive.cuh b/zig/kernels/cuda/nemochonk/nc_route_adaptive.cuh
+index ac1e75b..de53279 100644
+--- a/zig/kernels/cuda/nemochonk/nc_route_adaptive.cuh
++++ b/zig/kernels/cuda/nemochonk/nc_route_adaptive.cuh
+@@ -1,4 +1,4 @@
+-// 0x666c6f's L8 fold: a row keeps min_keep picks, then the fewest covering the share; folded slots ride pick 0 at w 0.
++// 0x666c6f's L8 fold: a row keeps min_keep picks, then the fewest covering the share; folded slots use an invalid expert at zero weight.
+ #pragma once
+ #include <stdint.h>
+ 
+@@ -26,7 +26,7 @@ __device__ __forceinline__ unsigned fold(unsigned* ids, float* w, Args a) {
+     }
+   }
+   for (unsigned k = keep; k < a.topk; ++k) {
+-    ids[k] = ids[0];
++    ids[k] = UINT32_MAX;
+     w[k] = 0.f;
+   }
+   return keep;
+diff --git a/zig/tests/cuda/nc_route_adaptive_host.zig b/zig/tests/cuda/nc_route_adaptive_host.zig
+index 522adca..c6e6a5d 100644
+--- a/zig/tests/cuda/nc_route_adaptive_host.zig
++++ b/zig/tests/cuda/nc_route_adaptive_host.zig
+@@ -1,4 +1,4 @@
+-//! Adaptive top-k fold (0x666c6f's L8): keep bounds, coverage rule and the pick-0/weight-0 remap.
++//! Adaptive top-k fold (0x666c6f's L8): keep bounds, coverage rule and the sentinel/weight-0 remap.
+ const std = @import("std");
+ const t = std.testing;
+ 
+@@ -10,7 +10,7 @@ fn fold(ids: *[K]u32, w: *[K]f32, min_keep: u32, cover: f32) u32 {
+     return @intCast(tf_nc_route_adaptive_host(ids, w, K, min_keep, cover));
+ }
+ 
+-test "adaptive top-k: the kept tail covers the share, folded slots ride pick 0 at weight 0" {
++test "adaptive top-k: the kept tail covers the share, folded slots use an invalid ID at weight 0" {
+     // Tail weights below the cover share: 6 kept experts cover ~0.946 of the routed weight.
+     var ids = [_]u32{ 7, 3, 9, 1, 0, 5, 2, 8, 4, 6 };
+     var w = [_]f32{ 0.30, 0.20, 0.15, 0.10, 0.09, 0.07, 0.04, 0.03, 0.015, 0.005 };
+@@ -18,7 +18,7 @@ test "adaptive top-k: the kept tail covers the share, folded slots ride pick 0 a
+     try t.expectEqual(@as(u32, 6), keep);
+     try t.expectEqualSlices(u32, ids[0..4], &.{ 7, 3, 9, 1 });
+     for (6..K) |k| {
+-        try t.expectEqual(ids[0], ids[k]);
++        try t.expectEqual(@as(u32, 0xffffffff), ids[k]);
+         try t.expectEqual(@as(f32, 0), w[k]);
+     }
+ }
+@@ -38,7 +38,7 @@ test "adaptive top-k: a flat route folds only the last slot" {
+     var w = [_]f32{ 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10 };
+     const keep = fold(&ids, &w, 6, 0.9);
+     try t.expectEqual(@as(u32, K - 1), keep);
+-    try t.expectEqual(ids[0], ids[K - 1]);
++    try t.expectEqual(@as(u32, 0xffffffff), ids[K - 1]);
+     try t.expectEqual(@as(f32, 0), w[K - 1]);
+ }
+ 
